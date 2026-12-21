@@ -1,0 +1,28 @@
+{
+	"schemaVersion": 1,
+	"id": "intrinsic",
+	"version": "${version}",
+	"name": "Intrinsic",
+	"description": "This mod unlocks access to jdk.internal.misc.unsafe and jdk.incubator.vector for all mods running in the same JVM without adding runtime flags",
+	"authors": [
+		"ExodusCoder9"
+	],
+	"contact": {
+		"homepage": "https://github.com/The-Sterling-Project/Intrinsic",
+		"sources": "https://github.com/The-Sterling-Project/Intrinsic",
+		"issues": "https://github.com/The-Sterling-Project/Intrinsic/issues"
+	},
+	"license": "LGPL-3.0-only",
+	"icon": "assets/intrinsic/icon.png",
+	"environment": "*",
+	"entrypoints": {
+		"preLaunch": [
+			"intrinsic.IntrinsicPreLaunch"
+		]
+	},
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "*",
+		"java": ">=25"
+	}
+}

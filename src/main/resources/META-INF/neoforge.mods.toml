@@ -1,0 +1,25 @@
+modLoader = "lowcodefml"
+loaderVersion = "[4,)"
+license = "LGPL-3.0-only"
+issueTrackerURL = "https://github.com/The-Sterling-Project/Intrinsic/issues"
+
+[[mods]]
+modId = "intrinsic"
+version = "${version}"
+displayName = "Intrinsic"
+description = "Unlocks access to jdk.internal.misc.Unsafe and jdk.incubator.vector for mods without runtime JVM flags."
+authors = "ExodusCoder9"
+
+[[dependencies.intrinsic]]
+modId = "neoforge"
+type = "required"
+versionRange = "[26.4.0,)"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.intrinsic]]
+modId = "minecraft"
+type = "required"
+versionRange = "[26.4,)"
+ordering = "NONE"
+side = "BOTH"
