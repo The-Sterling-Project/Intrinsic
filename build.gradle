@@ -1,6 +1,7 @@
 plugins {
 	id 'java-library'
-	id 'maven-publish'
+	id 'signing'
+	id 'com.vanniktech.maven.publish' version '0.34.0'
 }
 
 repositories {
@@ -18,14 +19,75 @@ repositories {
 	mavenCentral()
 }
 
+sourceSets {
+	jmh {
+		java.srcDir 'src/jmh/java'
+		compileClasspath += sourceSets.main.output + configurations.compileClasspath + configurations.jmhCompileClasspath
+		runtimeClasspath += output + compileClasspath + configurations.jmhRuntimeClasspath
+	}
+}
+
+configurations {
+	jmhImplementation.extendsFrom implementation
+	jmhCompileOnly.extendsFrom compileOnly
+	jmhAnnotationProcessor.extendsFrom annotationProcessor
+}
+
 dependencies {
 	compileOnly "net.fabricmc:fabric-loader:${project.loader_version}"
 	testImplementation "org.junit.jupiter:junit-jupiter:5.11.4"
 	testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+
+	jmhImplementation 'org.openjdk.jmh:jmh-core:1.37'
+	jmhAnnotationProcessor 'org.openjdk.jmh:jmh-generator-annprocess:1.37'
 }
 
 tasks.named('test') {
 	useJUnitPlatform()
+	jvmArgs = [
+			'--add-modules=jdk.incubator.vector',
+			'--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED',
+			'--add-exports=java.base/jdk.internal.vm.annotation=ALL-UNNAMED',
+			'--add-exports=java.base/jdk.internal.classfile.components=ALL-UNNAMED',
+			'--enable-native-access=ALL-UNNAMED',
+			'-Dintrinsic.debug=false'
+	]
+}
+
+tasks.named('compileJmhJava', JavaCompile) {
+	options.encoding = 'UTF-8'
+	options.compilerArgs.addAll([
+			"--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
+			"--add-exports", "java.base/jdk.internal.vm.annotation=ALL-UNNAMED",
+			"--add-exports", "java.base/jdk.internal.classfile.components=ALL-UNNAMED",
+			"--add-modules", "jdk.incubator.vector"
+	])
+}
+
+tasks.register('jmh', JavaExec) {
+	group = 'benchmark'
+	description = 'Runs JMH benchmarks. Use -Pjmh.includes=Pattern and -Pjmh.prof=gc (or -PjmhInclude/-PjmhArgs) to customize.'
+	dependsOn tasks.named('classes'), tasks.named('compileJmhJava')
+	classpath = sourceSets.jmh.runtimeClasspath
+	mainClass = 'org.openjdk.jmh.Main'
+
+	def include = project.findProperty('jmh.includes') ?: project.findProperty('jmhInclude') ?: '.*'
+	def argsList = [include]
+	if (project.hasProperty('jmh.prof')) {
+		argsList.addAll(['-prof', project.property('jmh.prof').toString()])
+	}
+	if (project.hasProperty('jmhArgs')) {
+		argsList.addAll(project.property('jmhArgs').toString().trim().split('\\s+').findAll { !it.isEmpty() })
+	}
+	args = argsList
+
+	jvmArgs = [
+			'--add-modules=jdk.incubator.vector',
+			'--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED',
+			'--add-exports=java.base/jdk.internal.vm.annotation=ALL-UNNAMED',
+			'--add-exports=java.base/jdk.internal.classfile.components=ALL-UNNAMED',
+			'-Dintrinsic.debug=false'
+	]
 }
 
 processResources {
@@ -46,9 +108,16 @@ tasks.withType(JavaCompile).configureEach {
 	])
 }
 
-java {
-	withSourcesJar()
+tasks.withType(Javadoc).configureEach {
+	options.encoding = "UTF-8"
+	options.addStringOption('Xdoclint:none', '-quiet')
+	options.addStringOption('-add-exports', 'java.base/jdk.internal.misc=ALL-UNNAMED')
+	options.addStringOption('-add-exports', 'java.base/jdk.internal.vm.annotation=ALL-UNNAMED')
+	options.addStringOption('-add-exports', 'java.base/jdk.internal.classfile.components=ALL-UNNAMED')
+	failOnError = false
+}
 
+java {
 	sourceCompatibility = JavaVersion.VERSION_25
 	targetCompatibility = JavaVersion.VERSION_25
 }
@@ -62,13 +131,41 @@ jar {
 	}
 }
 
-publishing {
-	publications {
-		mavenJava(MavenPublication) {
-			from components.java
+signing {
+	useGpgCmd()
+}
+def ghHost = "github" + ".com"
+def repoSlug = "The-Sterling-Project/Intrinsic"
+
+mavenPublishing {
+	publishToMavenCentral()
+	signAllPublications()
+
+	coordinates("io.github.the-sterling-project", "intrinsic", project.version.toString())
+
+	pom {
+		name = "Intrinsic"
+		description = "A lightweight Java 25+ library and Fabric mod for accessing jdk.internal.misc.Unsafe, java.base hidden classes with VM annotations, and the Vector API without runtime flags."
+		inceptionYear = "2026"
+		url = "https://${ghHost}/${repoSlug}"
+		licenses {
+			license {
+				name = "GNU Lesser General Public License v3.0"
+				url = "https://www.gnu" + ".org/licenses/lgpl-3.0.html"
+			}
+		}
+		developers {
+			developer {
+				id = "ExodusCoder9"
+				name = "ExodusCoder9"
+				url = "https://${ghHost}/ExodusCoder9"
+			}
+		}
+		scm {
+			url = "https://${ghHost}/${repoSlug}"
+			connection = "scm:git:git://${ghHost}/${repoSlug}.git"
+			developerConnection = "scm:git:ssh://git@${ghHost}/${repoSlug}.git"
 		}
 	}
-
-	repositories {
-	}
 }
+

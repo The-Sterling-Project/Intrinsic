@@ -38,6 +38,24 @@ public final class Intrinsic {
     private static final String CLASS_UNSAFE_NAME = "intrinsic.internal.misc.Unsafe";
     private static final String CLASS_FLOAT8_RESOURCE = "/intrinsic/vector/IntrinsicFloat8.class";
     private static final String CLASS_FLOAT8_NAME = "intrinsic.vector.IntrinsicFloat8";
+    private static final String[][] BOOTSTRAP_STABLE_GROUPS = {
+            { "intrinsic.stable.StableBoolean" },
+            { "intrinsic.stable.StableDouble" },
+            { "intrinsic.stable.StableDoubleArray" },
+            { "intrinsic.stable.StableEnumMap" },
+            { "intrinsic.stable.StableFloat" },
+            { "intrinsic.stable.StableFloatArray" },
+            { "intrinsic.stable.StableInt" },
+            { "intrinsic.stable.StableIntArray", "intrinsic.stable.StableFlags", "intrinsic.stable.ReloadableFlags" },
+            { "intrinsic.stable.StableIntMap", "intrinsic.stable.StableIntMap$Builder" },
+            { "intrinsic.stable.StableIntMatrix" },
+            { "intrinsic.stable.StableLong" },
+            { "intrinsic.stable.StableLongArray" },
+            { "intrinsic.stable.StableLongMap", "intrinsic.stable.StableLongMap$Builder" },
+            { "intrinsic.stable.StableObjectArray" },
+            { "intrinsic.stable.StableValue" }
+    };
+    private static final MethodHandle FIND_LOADED_CLASS;
     private static final int ACCESS_VM_ANNOTATIONS = 8;
     private static final MethodHandles.Lookup IMPL_LOOKUP;
     private static final MethodHandle ADD_EXPORTS;
@@ -57,7 +75,7 @@ public final class Intrinsic {
     private static volatile Module bootstrapFloat8Module;
     private static final boolean DEBUG = Boolean.getBoolean("intrinsic.debug");
     private static volatile Throwable initError;
-    private static volatile Throwable lastDefineError;
+    private static final ThreadLocal<Throwable> LAST_DEFINE_ERROR = new ThreadLocal<>();
     private static final ClassValue<MethodHandles.Lookup> JAVA_BASE_CACHE = new ClassValue<>() {
         @Override
         protected MethodHandles.Lookup computeValue(Class<?> type) {
@@ -95,6 +113,7 @@ public final class Intrinsic {
         MAKE_HIDDEN_CLASS_DEFINER = resolveMakeHiddenClassDefiner();
         DEFAULT_DUMPER = resolveDefaultDumper();
         DEFINE_HIDDEN_CLASS_AS_LOOKUP = resolveDefineClassAsLookup();
+        FIND_LOADED_CLASS = findVirtual(ClassLoader.class, "findLoadedClass", Class.class, String.class);
         VECTOR_MODULE = resolveVectorModule();
         initialize();
     }
@@ -125,6 +144,59 @@ public final class Intrinsic {
                     bootstrapFloat8Module = bootstrapFloat8.getModule();
                     unlockModule(bootstrapFloat8Module);
                 }
+                ClassLoader selfLoader = Intrinsic.class.getClassLoader();
+                java.util.HashSet<Module> unlocked = new java.util.HashSet<>();
+                for (String[] group : BOOTSTRAP_STABLE_GROUPS) {
+                    if (anyLoaded(selfLoader, group)) {
+                        continue;
+                    }
+                    java.util.ArrayList<byte[]> prepared = new java.util.ArrayList<>(group.length);
+                    boolean ok = true;
+                    for (String stableClassName : group) {
+                        String resource = "/" + stableClassName.replace('.', '/') + ".class";
+                        try (InputStream in = Intrinsic.class.getResourceAsStream(resource)) {
+                            if (in == null) {
+                                debugLog("bootstrapGroup missing " + stableClassName, new IllegalStateException("Missing bootstrap resource: " + resource));
+                                ok = false;
+                                break;
+                            }
+                            byte[] bytes = in.readAllBytes();
+                            bytes = rewriteVmAnnotationMirrors(bytes);
+                            prepared.add(bytes);
+                        } catch (Throwable t) {
+                            debugLog("bootstrapGroup prepare " + stableClassName, t);
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok || prepared.size() != group.length) {
+                        continue;
+                    }
+                    for (int gi = 0; gi < group.length; gi++) {
+                        String stableClassName = group[gi];
+                        byte[] bytes = prepared.get(gi);
+                        try {
+                            if (DEFINE_CLASS == null) {
+                                break;
+                            }
+                            Object defined = DEFINE_CLASS.invokeWithArguments(
+                                    stableClassName, bytes, 0, bytes.length, null, null);
+                            if (defined instanceof Class<?> stableClass) {
+                                Module m = stableClass.getModule();
+                                if (unlocked.add(m)) {
+                                    unlockModule(m);
+                                }
+                            } else {
+                                debugLog("bootstrapGroup define " + stableClassName,
+                                        new IllegalStateException("DEFINE_CLASS returned non-Class for " + stableClassName));
+                                break;
+                            }
+                        } catch (Throwable t) {
+                            debugLog("bootstrapGroup define " + stableClassName, t);
+                            break;
+                        }
+                    }
+                }
                 Module self = Intrinsic.class.getModule();
                 unlockModule(self);
                 ModuleLayer layer = self.getLayer();
@@ -149,7 +221,7 @@ public final class Intrinsic {
     }
 
     public static Throwable lastDefineError() {
-        return lastDefineError;
+        return LAST_DEFINE_ERROR.get();
     }
 
     public static MethodHandles.Lookup defineInJavaBaseCached(Class<?> templateClass) {
@@ -167,6 +239,7 @@ public final class Intrinsic {
 
     public static Class<?> loadPrivileged(Class<?> templateClass) {
         initialize();
+        LAST_DEFINE_ERROR.remove();
         if (templateClass == null) {
             return null;
         }
@@ -178,7 +251,7 @@ public final class Intrinsic {
             MethodHandles.Lookup lookup = definePrivilegedHiddenClass(templateClass, in.readAllBytes());
             return lookup == null ? null : lookup.lookupClass();
         } catch (Throwable t) {
-            lastDefineError = t;
+            LAST_DEFINE_ERROR.set(t);
             return null;
         }
     }
@@ -186,6 +259,7 @@ public final class Intrinsic {
 
     public static MethodHandles.Lookup definePrivilegedHiddenClass(Class<?> hostClass, byte[] classBytes) {
         initialize();
+        LAST_DEFINE_ERROR.remove();
         if (hostClass == null || classBytes == null) {
             return null;
         }
@@ -193,7 +267,7 @@ public final class Intrinsic {
             byte[] rewritten = rewriteVmAnnotationMirrors(classBytes);
             return definePrivilegedHiddenClassRaw(hostClass, rewritten);
         } catch (Throwable t) {
-            lastDefineError = t;
+            LAST_DEFINE_ERROR.set(t);
             return null;
         }
     }
@@ -214,7 +288,7 @@ public final class Intrinsic {
             return (MethodHandles.Lookup) DEFINE_HIDDEN_CLASS_AS_LOOKUP.invokeWithArguments(
                     definer, true, null);
         } catch (Throwable t) {
-            lastDefineError = t;
+            LAST_DEFINE_ERROR.set(t);
             return null;
         }
     }
@@ -231,20 +305,21 @@ public final class Intrinsic {
             }
             return defineInJavaBase(in.readAllBytes());
         } catch (Throwable t) {
-            lastDefineError = t;
+            LAST_DEFINE_ERROR.set(t);
             return null;
         }
     }
 
     public static MethodHandles.Lookup defineInJavaBase(byte[] classBytes) {
         initialize();
+        LAST_DEFINE_ERROR.remove();
         if (classBytes == null) {
             return null;
         }
         try {
             String oldName = classInternalName(classBytes);
             if (oldName == null) {
-                lastDefineError = new IllegalArgumentException("Could not parse class internal name");
+                LAST_DEFINE_ERROR.set(new IllegalArgumentException("Could not parse class internal name"));
                 return null;
             }
             int slash = oldName.lastIndexOf('/');
@@ -273,7 +348,7 @@ public final class Intrinsic {
             rewritten = rewriteVmAnnotationMirrors(rewritten);
             return definePrivilegedHiddenClassRaw(MethodHandles.class, rewritten);
         } catch (Throwable t) {
-            lastDefineError = t;
+            LAST_DEFINE_ERROR.set(t);
             return null;
         }
     }
@@ -300,7 +375,7 @@ public final class Intrinsic {
         }
         MethodHandles.Lookup lookup = defineInJavaBaseCached(templateClass);
         if (lookup == null) {
-            throw new IntrinsicDefineException("Failed to define template in java.base: " + templateClass.getName(), lastDefineError);
+            throw new IntrinsicDefineException("Failed to define template in java.base: " + templateClass.getName(), LAST_DEFINE_ERROR.get());
         }
         Class<?> hidden = lookup.lookupClass();
         Method method = resolveStaticMethod(hidden, methodName, type);
@@ -369,7 +444,11 @@ public final class Intrinsic {
             long offset = (long) sunUnsafeClass.getMethod("staticFieldOffset", Field.class).invoke(sunUnsafe, implField);
             return (MethodHandles.Lookup) sunUnsafeClass.getMethod("getObject", Object.class, long.class)
                     .invoke(sunUnsafe, base, offset);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            if (initError == null) {
+                initError = t;
+            }
+            debugLog("lookupImplLookup", t);
             return null;
         }
     }
@@ -576,6 +655,21 @@ public final class Intrinsic {
         return ((bytes[offset] & 0xff) << 8) | (bytes[offset + 1] & 0xff);
     }
 
+    private static boolean anyLoaded(ClassLoader loader, String[] classNames) {
+        if (loader == null || FIND_LOADED_CLASS == null) {
+            return false;
+        }
+        for (String name : classNames) {
+            try {
+                if (FIND_LOADED_CLASS.invokeWithArguments(loader, name) != null) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
     private static Class<?> defineBootstrapUnsafe() {
         return defineBootstrapClass(CLASS_UNSAFE_NAME, CLASS_UNSAFE_RESOURCE);
     }
@@ -593,7 +687,8 @@ public final class Intrinsic {
             Object defined = DEFINE_CLASS.invokeWithArguments(
                     className, bytes, 0, bytes.length, null, null);
             return defined instanceof Class<?> type ? type : null;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            debugLog("defineBootstrapClass " + className, t);
             return null;
         }
     }

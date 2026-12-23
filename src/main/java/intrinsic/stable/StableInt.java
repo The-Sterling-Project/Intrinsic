@@ -1,68 +1,88 @@
 package intrinsic.stable;
 
-import intrinsic.Intrinsic;
-import intrinsic.IntrinsicDefineException;
+import intrinsic.annotation.ForceInline;
+import intrinsic.annotation.Stable;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.function.IntSupplier;
+import jdk.internal.misc.Unsafe;
 
 public final class StableInt {
-    private static final MethodHandle CTOR;
+    private static final Unsafe U = Unsafe.getUnsafe();
+    private static final long ENCODED_OFFSET = U.objectFieldOffset(StableInt.class, "encoded");
     private static final MethodHandle GET;
-    private static final MethodHandle IS_SET;
-    private static final MethodHandle SET_ONCE;
-    private static final MethodHandle OR_ELSE_SET;
 
     static {
         try {
-            Intrinsic.initialize();
-            MethodHandles.Lookup lookup = Intrinsic.defineInJavaBase(intrinsic.stable.internal.StableIntImplTemplate.class);
-            if (lookup == null) throw new IntrinsicDefineException("Failed to define StableInt impl", Intrinsic.lastDefineError());
-            Class<?> c = lookup.lookupClass();
-            CTOR = lookup.findConstructor(c, MethodType.methodType(void.class)).asType(MethodType.methodType(Object.class));
-            GET = lookup.findVirtual(c, "get", MethodType.methodType(int.class)).asType(MethodType.methodType(int.class, Object.class));
-            IS_SET = lookup.findVirtual(c, "isSet", MethodType.methodType(boolean.class)).asType(MethodType.methodType(boolean.class, Object.class));
-            SET_ONCE = lookup.findVirtual(c, "setOnce", MethodType.methodType(void.class, int.class)).asType(MethodType.methodType(void.class, Object.class, int.class));
-            OR_ELSE_SET = lookup.findVirtual(c, "orElseSet", MethodType.methodType(int.class, Object.class)).asType(MethodType.methodType(int.class, Object.class, Object.class));
+            GET = MethodHandles.lookup().findVirtual(StableInt.class, "get", MethodType.methodType(int.class));
         } catch (Throwable t) {
             throw new ExceptionInInitializerError(t);
         }
     }
 
-    private final Object hidden;
+    @Stable
+    private long encoded;
 
     public StableInt() {
-        try {
-            this.hidden = CTOR.invokeExact();
-        } catch (Throwable t) {
-            throw new IllegalStateException("Failed to create StableInt", t);
-        }
     }
 
+    @ForceInline
     public int get() {
-        try { return (int) GET.invokeExact(hidden); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        long e = encoded;
+        if (e == 0L) {
+            throw new IllegalStateException("StableInt not initialized");
+        }
+        return (int) e;
     }
 
+    @ForceInline
+    public int getAcquire() {
+        long e = U.getLongAcquire(this, ENCODED_OFFSET);
+        if (e == 0L) {
+            throw new IllegalStateException("StableInt not initialized");
+        }
+        return (int) e;
+    }
+
+    @ForceInline
     public boolean isSet() {
-        try { return (boolean) IS_SET.invokeExact(hidden); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        return U.getLongAcquire(this, ENCODED_OFFSET) != 0L;
     }
 
+    @ForceInline
     public void setOnce(int value) {
-        try { SET_ONCE.invokeExact(hidden, value); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        if (encoded != 0L) {
+            throw new IllegalStateException("StableInt already set");
+        }
+        setOnceSlow(value);
     }
 
+    private synchronized void setOnceSlow(int value) {
+        if (encoded != 0L) {
+            throw new IllegalStateException("StableInt already set");
+        }
+        U.putLongRelease(this, ENCODED_OFFSET, (value & 0xFFFF_FFFFL) | (1L << 32));
+    }
+
+    @ForceInline
     public int orElseSet(IntSupplier supplier) {
         if (supplier == null) throw new IllegalArgumentException("supplier is null");
-        try { return (int) OR_ELSE_SET.invokeExact(hidden, (Object) supplier); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        long e = U.getLongAcquire(this, ENCODED_OFFSET);
+        if (e != 0L) {
+            return (int) e;
+        }
+        return computeSlow(supplier);
+    }
+
+    private synchronized int computeSlow(IntSupplier supplier) {
+        long e = encoded;
+        if (e != 0L) {
+            return (int) e;
+        }
+        int v = supplier.getAsInt();
+        U.putLongRelease(this, ENCODED_OFFSET, (v & 0xFFFF_FFFFL) | (1L << 32));
+        return v;
     }
 
     public MethodHandle asMethodHandle() {
@@ -70,6 +90,6 @@ public final class StableInt {
     }
 
     public MethodHandle getterHandle() {
-        return GET.bindTo(hidden);
+        return GET.bindTo(this);
     }
 }

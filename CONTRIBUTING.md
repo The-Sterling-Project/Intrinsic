@@ -2,19 +2,23 @@
 
 Thanks for looking to contribute to Intrinsic.
 
+## Licensing of Contributions
+
+By submitting a contribution (code, documentation, or any other material), you agree that it will be licensed under this project's license (GNU Lesser General Public License v3.0 only) and that you have the right to submit it under those terms. If you do not agree, do not submit a pull request , contributions that do not meet these terms will not be accepted.
+
+
 ## AI Policy
 
-- **Do not submit AI written code.** All code changes including scripts and Tests have to be human written.
-- **AI assisted documentation fixes are welcome.** Pull requests that use AI to fix typos, clarity, or accuracy in `README.md`, `DOCS.md`, or any other future documentation are fine since for documentation only , I did use AI ,  so it's fine , just double check that everything matches the actual code and be honest if you did use AI .
+You can use AI but every Pull request using it in any way , has to have an "assisted by:" tag and also should honestly disclose what you used it for , PRs should NEVER be opened by LLM's and all code must be written by them , must be reviewed and understood by you completely and you must also be ready to defend your changes to the questions of maintainers , if you cant explain your change and/or we think a llm submitted the PR by itself , we will close it immediately .
 
 ## Code Style
 
 - **Java version:** Target Java 25 (`sourceCompatibility` / `targetCompatibility` = `25`).
 - **Formatting:** Use 4 space indentation, UTF-8 encoding, and standard Java naming rules.
-- **Comments:** Keep code self-explanatory; do not add unnecessary comments (only `src/main/java/intrinsic/internal/misc/Unsafe.java`, which is machine-generated, carries Javadoc).
+- **Comments:** Keep code self-explanatory; do not add unnecessary comments, and avoid `;` inside comments (keep Javadoc concise and accurate where present on public APIs outside `intrinsic.vector`).
 - **Generated files:** Do not hand-edit `Unsafe.java` — regenerate it with `intrinsic.gen.UnsafeWrapperGenerator`.
 - **Specific Rules:**
-  - Prefer `jdk.internal.misc.Unsafe` (e.g., `put*Release`, `loadFence()`) over `VarHandle` inside `java.base` hidden templates.
+  - Prefer `jdk.internal.misc.Unsafe` typed `get*Acquire` / `put*Release` loads and stores over `VarHandle` inside `java.base` hidden templates and `intrinsic.stable.*`.
   - Keep hidden class templates free of `ldc` self class literals and cross classloader symbolic references (use `MethodHandles.lookup().lookupClass()` when needed).
   - Do not silently swallow errors in bootstrap/init paths without recording them.
   - Keep changes minimal and warning free.

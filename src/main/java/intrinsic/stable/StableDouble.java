@@ -1,68 +1,89 @@
 package intrinsic.stable;
 
-import intrinsic.Intrinsic;
-import intrinsic.IntrinsicDefineException;
+import intrinsic.annotation.ForceInline;
+import intrinsic.annotation.Stable;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.function.DoubleSupplier;
+import jdk.internal.misc.Unsafe;
 
 public final class StableDouble {
-    private static final MethodHandle CTOR;
+    private static final Unsafe U = Unsafe.getUnsafe();
+    private static final long SET_OFFSET = U.objectFieldOffset(StableDouble.class, "set");
     private static final MethodHandle GET;
-    private static final MethodHandle IS_SET;
-    private static final MethodHandle SET_ONCE;
-    private static final MethodHandle OR_ELSE_SET;
 
     static {
         try {
-            Intrinsic.initialize();
-            MethodHandles.Lookup lookup = Intrinsic.defineInJavaBase(intrinsic.stable.internal.StableDoubleImplTemplate.class);
-            if (lookup == null) throw new IntrinsicDefineException("Failed to define StableDouble impl", Intrinsic.lastDefineError());
-            Class<?> c = lookup.lookupClass();
-            CTOR = lookup.findConstructor(c, MethodType.methodType(void.class)).asType(MethodType.methodType(Object.class));
-            GET = lookup.findVirtual(c, "get", MethodType.methodType(double.class)).asType(MethodType.methodType(double.class, Object.class));
-            IS_SET = lookup.findVirtual(c, "isSet", MethodType.methodType(boolean.class)).asType(MethodType.methodType(boolean.class, Object.class));
-            SET_ONCE = lookup.findVirtual(c, "setOnce", MethodType.methodType(void.class, double.class)).asType(MethodType.methodType(void.class, Object.class, double.class));
-            OR_ELSE_SET = lookup.findVirtual(c, "orElseSet", MethodType.methodType(double.class, Object.class)).asType(MethodType.methodType(double.class, Object.class, Object.class));
+            GET = MethodHandles.lookup().findVirtual(StableDouble.class, "get", MethodType.methodType(double.class));
         } catch (Throwable t) {
             throw new ExceptionInInitializerError(t);
         }
     }
 
-    private final Object hidden;
+    @Stable
+    private int hi;
+    @Stable
+    private int lo;
+    @Stable
+    private int set;
 
     public StableDouble() {
-        try {
-            this.hidden = CTOR.invokeExact();
-        } catch (Throwable t) {
-            throw new IllegalStateException("Failed to create StableDouble", t);
-        }
     }
 
+    @ForceInline
     public double get() {
-        try { return (double) GET.invokeExact(hidden); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        if (U.getIntAcquire(this, SET_OFFSET) == 0) {
+            throw new IllegalStateException("StableDouble not initialized");
+        }
+        long bits = (((long) hi) << 32) | (lo & 0xFFFF_FFFFL);
+        return Double.longBitsToDouble(bits);
     }
 
+    @ForceInline
     public boolean isSet() {
-        try { return (boolean) IS_SET.invokeExact(hidden); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        return U.getIntAcquire(this, SET_OFFSET) != 0;
     }
 
+    @ForceInline
     public void setOnce(double value) {
-        try { SET_ONCE.invokeExact(hidden, value); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        if (set != 0) {
+            throw new IllegalStateException("StableDouble already set");
+        }
+        setOnceSlow(value);
     }
 
+    private synchronized void setOnceSlow(double value) {
+        if (set != 0) {
+            throw new IllegalStateException("StableDouble already set");
+        }
+        long bits = Double.doubleToRawLongBits(value);
+        hi = (int) (bits >>> 32);
+        lo = (int) bits;
+        U.putIntRelease(this, SET_OFFSET, 1);
+    }
+
+    @ForceInline
     public double orElseSet(DoubleSupplier supplier) {
         if (supplier == null) throw new IllegalArgumentException("supplier is null");
-        try { return (double) OR_ELSE_SET.invokeExact(hidden, (Object) supplier); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        if (U.getIntAcquire(this, SET_OFFSET) != 0) {
+            long bits = (((long) hi) << 32) | (lo & 0xFFFF_FFFFL);
+            return Double.longBitsToDouble(bits);
+        }
+        return computeSlow(supplier);
+    }
+
+    private synchronized double computeSlow(DoubleSupplier supplier) {
+        if (U.getIntAcquire(this, SET_OFFSET) != 0) {
+            long bits = (((long) hi) << 32) | (lo & 0xFFFF_FFFFL);
+            return Double.longBitsToDouble(bits);
+        }
+        double v = supplier.getAsDouble();
+        long bits = Double.doubleToRawLongBits(v);
+        hi = (int) (bits >>> 32);
+        lo = (int) bits;
+        U.putIntRelease(this, SET_OFFSET, 1);
+        return v;
     }
 
     public MethodHandle asMethodHandle() {
@@ -70,6 +91,6 @@ public final class StableDouble {
     }
 
     public MethodHandle getterHandle() {
-        return GET.bindTo(hidden);
+        return GET.bindTo(this);
     }
 }

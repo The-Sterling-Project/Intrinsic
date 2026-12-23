@@ -1,7 +1,7 @@
 package intrinsic.stable;
 
-import intrinsic.Intrinsic;
-import intrinsic.IntrinsicDefineException;
+import intrinsic.annotation.ForceInline;
+import intrinsic.annotation.Stable;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -10,45 +10,86 @@ import java.util.HashSet;
 import java.util.Set;
 
 public final class StableIntMap<V> {
-    private static final MethodHandle CTOR;
+    private static final Object NULL = new Object();
     private static final MethodHandle GET;
-    private static final MethodHandle CONTAINS;
+
     static {
         try {
-            Intrinsic.initialize();
-            MethodHandles.Lookup lookup = Intrinsic.defineInJavaBase(intrinsic.stable.internal.StableIntMapImplTemplate.class);
-            if (lookup == null) throw new IntrinsicDefineException("Failed to define StableIntMap impl", Intrinsic.lastDefineError());
-            Class<?> c = lookup.lookupClass();
-            CTOR = lookup.findConstructor(c, MethodType.methodType(void.class, int[].class, Object[].class)).asType(MethodType.methodType(Object.class, int[].class, Object[].class));
-            GET = lookup.findVirtual(c, "get", MethodType.methodType(Object.class, int.class)).asType(MethodType.methodType(Object.class, Object.class, int.class));
-            CONTAINS = lookup.findVirtual(c, "containsKey", MethodType.methodType(boolean.class, int.class)).asType(MethodType.methodType(boolean.class, Object.class, int.class));
-        } catch (Throwable t) { throw new ExceptionInInitializerError(t); }
+            GET = MethodHandles.lookup().findVirtual(StableIntMap.class, "get", MethodType.methodType(Object.class, int.class));
+        } catch (Throwable t) {
+            throw new ExceptionInInitializerError(t);
+        }
     }
 
-    private final Object hidden;
+    @Stable
+    private final int[] keys;
+    @Stable
+    private final Object[] values;
+    private final int mask;
 
-    private StableIntMap(Object hidden) { this.hidden = hidden; }
+    private StableIntMap(int[] ks, Object[] vs) {
+        long target = Math.max(2L, (long) ks.length * 2L);
+        if (target > (1 << 30)) {
+            throw new IllegalArgumentException("Map too large");
+        }
+        int size = 1;
+        while (size < target) size <<= 1;
+        this.keys = new int[size];
+        this.values = new Object[size];
+        this.mask = size - 1;
+        for (int i = 0; i < ks.length; i++) {
+            int key = ks[i];
+            int slot = mix(key) & mask;
+            while (values[slot] != null) {
+                if (keys[slot] == key) throw new IllegalArgumentException("Duplicate key: " + key);
+                slot = (slot + 1) & mask;
+            }
+            keys[slot] = key;
+            Object v = vs[i];
+            values[slot] = (v == null) ? NULL : v;
+        }
+    }
 
+    private static int mix(int x) {
+        int h = x * 0x9E3779B9;
+        return h ^ (h >>> 16);
+    }
+
+    @ForceInline
     @SuppressWarnings("unchecked")
     public V get(int key) {
-        try { return (V) GET.invokeExact(hidden, key); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        int slot = mix(key) & mask;
+        while (true) {
+            Object v = values[slot];
+            if (v == null) return null;
+            if (keys[slot] == key) {
+                return v == NULL ? null : (V) v;
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
+    @ForceInline
     public boolean containsKey(int key) {
-        try { return (boolean) CONTAINS.invokeExact(hidden, key); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        int slot = mix(key) & mask;
+        while (true) {
+            if (values[slot] == null) return false;
+            if (keys[slot] == key) return true;
+            slot = (slot + 1) & mask;
+        }
     }
 
     public MethodHandle asMethodHandle() {
         return getterHandle();
     }
 
-    public MethodHandle getterHandle() { return GET.bindTo(hidden); }
+    public MethodHandle getterHandle() {
+        return GET.bindTo(this);
+    }
 
-    public static <V> Builder<V> builder() { return new Builder<>(); }
+    public static <V> Builder<V> builder() {
+        return new Builder<>();
+    }
 
     public static final class Builder<V> {
         private int[] keys = new int[8];
@@ -59,8 +100,10 @@ public final class StableIntMap<V> {
         public Builder<V> put(int key, V value) {
             if (!seen.add(key)) throw new IllegalArgumentException("Duplicate key: " + key);
             if (size == keys.length) {
-                keys = Arrays.copyOf(keys, keys.length * 2);
-                values = Arrays.copyOf(values, values.length * 2);
+                int newSize = keys.length * 2;
+                if (newSize < 0) throw new IllegalArgumentException("Map too large");
+                keys = Arrays.copyOf(keys, newSize);
+                values = Arrays.copyOf(values, newSize);
             }
             keys[size] = key;
             values[size] = value;
@@ -69,12 +112,7 @@ public final class StableIntMap<V> {
         }
 
         public StableIntMap<V> freeze() {
-            try {
-                Object hidden = CTOR.invokeExact(Arrays.copyOf(keys, size), Arrays.copyOf(values, size));
-                return new StableIntMap<>(hidden);
-            } catch (Throwable t) {
-                throw new IllegalStateException("Failed to freeze StableIntMap", t);
-            }
+            return new StableIntMap<>(Arrays.copyOf(keys, size), Arrays.copyOf(values, size));
         }
     }
 }
