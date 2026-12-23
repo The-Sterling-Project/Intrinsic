@@ -1,45 +1,97 @@
 package intrinsic.stable;
 
-import intrinsic.Intrinsic;
-import intrinsic.IntrinsicDefineException;
+import intrinsic.annotation.ForceInline;
+import intrinsic.annotation.Stable;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.util.Objects;
 import java.util.function.Supplier;
+import jdk.internal.misc.Unsafe;
 
 public final class StableObjectArray<T> {
-    private static final MethodHandle CTOR;
-    private static final MethodHandle LENGTH;
+    private static final Unsafe U = Unsafe.getUnsafe();
+    private static final Object NULL = new Object();
     private static final MethodHandle GET;
-    private static final MethodHandle IS_SET;
-    private static final MethodHandle SET_ONCE;
-    private static final MethodHandle OR_ELSE_SET;
+
     static {
         try {
-            Intrinsic.initialize();
-            MethodHandles.Lookup lookup = Intrinsic.defineInJavaBase(intrinsic.stable.internal.StableObjectArrayImplTemplate.class);
-            if (lookup == null) throw new IntrinsicDefineException("Failed to define StableObjectArray impl", Intrinsic.lastDefineError());
-            Class<?> c = lookup.lookupClass();
-            CTOR = lookup.findConstructor(c, MethodType.methodType(void.class, int.class)).asType(MethodType.methodType(Object.class, int.class));
-            LENGTH = lookup.findVirtual(c, "length", MethodType.methodType(int.class)).asType(MethodType.methodType(int.class, Object.class));
-            GET = lookup.findVirtual(c, "get", MethodType.methodType(Object.class, int.class)).asType(MethodType.methodType(Object.class, Object.class, int.class));
-            IS_SET = lookup.findVirtual(c, "isSet", MethodType.methodType(boolean.class, int.class)).asType(MethodType.methodType(boolean.class, Object.class, int.class));
-            SET_ONCE = lookup.findVirtual(c, "setOnce", MethodType.methodType(void.class, int.class, Object.class)).asType(MethodType.methodType(void.class, Object.class, int.class, Object.class));
-            OR_ELSE_SET = lookup.findVirtual(c, "orElseSet", MethodType.methodType(Object.class, int.class, Object.class)).asType(MethodType.methodType(Object.class, Object.class, int.class, Object.class));
-        } catch (Throwable t) { throw new ExceptionInInitializerError(t); }
+            GET = MethodHandles.lookup().findVirtual(StableObjectArray.class, "get", MethodType.methodType(Object.class, int.class));
+        } catch (Throwable t) {
+            throw new ExceptionInInitializerError(t);
+        }
     }
-    private final Object hidden;
-    public StableObjectArray(int length) { try { this.hidden = CTOR.invokeExact(length); } catch (Throwable t) { throw new IllegalStateException("Failed to create StableObjectArray", t); } }
-    public int length() { try { return (int) LENGTH.invokeExact(hidden); } catch (RuntimeException | Error e) { throw e; } catch (Throwable t) { throw new RuntimeException(t); } }
+
+    @Stable
+    private final Object[] values;
+
+    public StableObjectArray(int length) {
+        if (length < 0) throw new IllegalArgumentException("length < 0");
+        this.values = new Object[length];
+    }
+
+    @ForceInline
+    public int length() {
+        return values.length;
+    }
+
+    @ForceInline
     @SuppressWarnings("unchecked")
-    public T get(int index) { try { return (T) GET.invokeExact(hidden, index); } catch (RuntimeException | Error e) { throw e; } catch (Throwable t) { throw new RuntimeException(t); } }
-    public boolean isSet(int index) { try { return (boolean) IS_SET.invokeExact(hidden, index); } catch (RuntimeException | Error e) { throw e; } catch (Throwable t) { throw new RuntimeException(t); } }
-    public void setOnce(int index, T value) { try { SET_ONCE.invokeExact(hidden, index, (Object) value); } catch (RuntimeException | Error e) { throw e; } catch (Throwable t) { throw new RuntimeException(t); } }
+    public T get(int index) {
+        Objects.checkIndex(index, values.length);
+        long offset = Unsafe.ARRAY_OBJECT_BASE_OFFSET + ((long) index * Unsafe.ARRAY_OBJECT_INDEX_SCALE);
+        Object v = U.getReferenceAcquire(values, offset);
+        if (v == null) throw new IllegalStateException("StableObjectArray element not initialized: " + index);
+        return v == NULL ? null : (T) v;
+    }
+
+    @ForceInline
+    public boolean isSet(int index) {
+        Objects.checkIndex(index, values.length);
+        long offset = Unsafe.ARRAY_OBJECT_BASE_OFFSET + ((long) index * Unsafe.ARRAY_OBJECT_INDEX_SCALE);
+        return U.getReferenceAcquire(values, offset) != null;
+    }
+
+    @ForceInline
+    public void setOnce(int index, T value) {
+        if (values[index] != null) throw new IllegalStateException("StableObjectArray element already set: " + index);
+        setOnceSlow(index, value);
+    }
+
+    private synchronized void setOnceSlow(int index, T value) {
+        if (values[index] != null) throw new IllegalStateException("StableObjectArray element already set: " + index);
+        long offset = Unsafe.ARRAY_OBJECT_BASE_OFFSET + ((long) index * Unsafe.ARRAY_OBJECT_INDEX_SCALE);
+        U.putReferenceRelease(values, offset, (value == null) ? NULL : value);
+    }
+
+    @ForceInline
     @SuppressWarnings("unchecked")
-    public T orElseSet(int index, Supplier<? extends T> supplier) { if (supplier == null) throw new IllegalArgumentException("supplier is null"); try { return (T) OR_ELSE_SET.invokeExact(hidden, index, (Object) supplier); } catch (RuntimeException | Error e) { throw e; } catch (Throwable t) { throw new RuntimeException(t); } }
+    public T orElseSet(int index, Supplier<? extends T> supplier) {
+        if (supplier == null) throw new IllegalArgumentException("supplier is null");
+        Objects.checkIndex(index, values.length);
+        long offset = Unsafe.ARRAY_OBJECT_BASE_OFFSET + ((long) index * Unsafe.ARRAY_OBJECT_INDEX_SCALE);
+        Object v = U.getReferenceAcquire(values, offset);
+        if (v != null) {
+            return v == NULL ? null : (T) v;
+        }
+        return computeSlow(index, supplier);
+    }
+
+    @SuppressWarnings("unchecked")
+    private synchronized T computeSlow(int index, Supplier<? extends T> supplier) {
+        Object v = values[index];
+        if (v != null) return v == NULL ? null : (T) v;
+        T computed = supplier.get();
+        long offset = Unsafe.ARRAY_OBJECT_BASE_OFFSET + ((long) index * Unsafe.ARRAY_OBJECT_INDEX_SCALE);
+        U.putReferenceRelease(values, offset, (computed == null) ? NULL : computed);
+        return computed;
+    }
+
     public MethodHandle asMethodHandle() {
         return getterHandle();
     }
 
-    public MethodHandle getterHandle() { return GET.bindTo(hidden); }
+    public MethodHandle getterHandle() {
+        return GET.bindTo(this);
+    }
 }

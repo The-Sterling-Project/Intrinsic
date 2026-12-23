@@ -69,6 +69,86 @@ public class StandaloneIntrinsicTest {
             assertEquals(0f + 1f + 2f + 3f + 4f, IntrinsicFloat8.sum(a, 5));
             assertEquals(28f, IntrinsicFloat8.sum(a, 8));
             assertEquals(36f, IntrinsicFloat8.sum(a, count));
+
+            // Partially overlapping buffers force scalarMul (validates '*' vs '-' even with VectorSupport).
+            // out = addrA - 4 bytes (backward overlap) so each source element is read before being overwritten.
+            long overlapCount = 5;
+            long overlapBytes = (overlapCount + 1) * Float.BYTES;
+            long overlapBuf = Unsafe.allocateMemory(overlapBytes);
+            long overlapB = Unsafe.allocateMemory(overlapBytes);
+            try {
+                long overlapA = overlapBuf + Float.BYTES;
+                for (int i = 0; i < overlapCount; i++) {
+                    Unsafe.putFloat(overlapA + (long) i * Float.BYTES, i + 1f);
+                    Unsafe.putFloat(overlapB + (long) i * Float.BYTES, 3f);
+                }
+                Unsafe.putFloat(overlapBuf, -99f);
+                IntrinsicFloat8.mulLoop(overlapA, overlapB, overlapBuf, (int) overlapCount);
+                for (int i = 0; i < overlapCount; i++) {
+                    assertEquals((i + 1f) * 3f, Unsafe.getFloat(overlapBuf + (long) i * Float.BYTES));
+                }
+                assertEquals((float) overlapCount, Unsafe.getFloat(overlapA + (long) (overlapCount - 1) * Float.BYTES));
+            } finally {
+                Unsafe.freeMemory(overlapBuf);
+                Unsafe.freeMemory(overlapB);
+            }
+
+            // Forward overlap: out = addrA + 4 bytes. out[i] aliases a[i+1], so sequential scalar
+            // reads a[i+1] after iteration i overwrote it (read-after-write hazard). The overlap
+            // guard must force scalar to avoid vector chunks reading not-yet-overwritten values.
+            int fwdCount = 40; // >= 32 to span multiple 8-lane vector chunks
+            long fwdBytes = (long) (fwdCount + 1) * Float.BYTES;
+            long fwdBuf = Unsafe.allocateMemory(fwdBytes);
+            long fwdBufRef = Unsafe.allocateMemory(fwdBytes);
+            long fwdB = Unsafe.allocateMemory((long) fwdCount * Float.BYTES);
+            try {
+                long fwdA = fwdBuf; // a occupies [0..count-1], out will occupy [1..count]
+                long fwdARef = fwdBufRef;
+                for (int i = 0; i < fwdCount; i++) {
+                    float av = (i + 2); // 2,3,4,...
+                    float bv = (i % 5) + 1; // 1..5 repeating
+                    Unsafe.putFloat(fwdA + (long) i * Float.BYTES, av);
+                    Unsafe.putFloat(fwdARef + (long) i * Float.BYTES, av);
+                    Unsafe.putFloat(fwdB + (long) i * Float.BYTES, bv);
+                }
+                // sentinel past end of a (will be overwritten by out's last element in ref)
+                Unsafe.putFloat(fwdBuf + (long) fwdCount * Float.BYTES, -999f);
+                Unsafe.putFloat(fwdBufRef + (long) fwdCount * Float.BYTES, -999f);
+
+                // Reference: sequential scalar on overlapping layout (out = a + 4 bytes).
+                for (int i = 0; i < fwdCount; i++) {
+                    float av = Unsafe.getFloat(fwdARef + (long) i * Float.BYTES);
+                    float bv = Unsafe.getFloat(fwdB + (long) i * Float.BYTES);
+                    Unsafe.putFloat(fwdARef + (long) (i + 1) * Float.BYTES, av * bv);
+                }
+
+                IntrinsicFloat8.mulLoop(fwdA, fwdB, fwdA + Float.BYTES, fwdCount);
+
+                // Must match sequential scalar element-by-element.
+                for (int i = 0; i < fwdCount; i++) {
+                    assertEquals(Unsafe.getFloat(fwdBufRef + (long) (i + 1) * Float.BYTES),
+                            Unsafe.getFloat(fwdBuf + (long) (i + 1) * Float.BYTES),
+                            "forward-overlap mismatch at " + i);
+                }
+                // a[0] is never written by out (out starts at a+4).
+                assertEquals(2f, Unsafe.getFloat(fwdBuf));
+
+                // Sanity: this forward-overlap result differs from non-overlapping multiply for at least one element,
+                // proving the hazard is real (otherwise the test would not catch a wrong vectorization).
+                boolean differsFromNonOverlap = false;
+                for (int i = 1; i < fwdCount; i++) {
+                    float nonOverlap = (i + 2) * ((i % 5) + 1);
+                    if (Float.compare(nonOverlap, Unsafe.getFloat(fwdBuf + (long) (i + 1) * Float.BYTES)) != 0) {
+                        differsFromNonOverlap = true;
+                        break;
+                    }
+                }
+                assertTrue(differsFromNonOverlap, "forward overlap should produce a read-after-write-dependent result");
+            } finally {
+                Unsafe.freeMemory(fwdBuf);
+                Unsafe.freeMemory(fwdBufRef);
+                Unsafe.freeMemory(fwdB);
+            }
         } finally {
             Unsafe.freeMemory(a);
             Unsafe.freeMemory(b);

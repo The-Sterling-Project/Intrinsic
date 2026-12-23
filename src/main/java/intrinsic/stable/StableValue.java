@@ -1,70 +1,93 @@
 package intrinsic.stable;
 
-import intrinsic.Intrinsic;
-import intrinsic.IntrinsicDefineException;
+import intrinsic.annotation.ForceInline;
+import intrinsic.annotation.Stable;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.function.Supplier;
+import jdk.internal.misc.Unsafe;
 
 public final class StableValue<T> {
-    private static final MethodHandle CTOR;
+    private static final Unsafe U = Unsafe.getUnsafe();
+    private static final long VALUE_OFFSET = U.objectFieldOffset(StableValue.class, "value");
+    private static final Object NULL = new Object();
     private static final MethodHandle GET;
-    private static final MethodHandle IS_SET;
-    private static final MethodHandle SET_ONCE;
-    private static final MethodHandle OR_ELSE_SET;
 
     static {
         try {
-            Intrinsic.initialize();
-            MethodHandles.Lookup lookup = Intrinsic.defineInJavaBase(intrinsic.stable.internal.StableValueImplTemplate.class);
-            if (lookup == null) throw new IntrinsicDefineException("Failed to define StableValue impl", Intrinsic.lastDefineError());
-            Class<?> c = lookup.lookupClass();
-            CTOR = lookup.findConstructor(c, MethodType.methodType(void.class)).asType(MethodType.methodType(Object.class));
-            GET = lookup.findVirtual(c, "get", MethodType.methodType(Object.class)).asType(MethodType.methodType(Object.class, Object.class));
-            IS_SET = lookup.findVirtual(c, "isSet", MethodType.methodType(boolean.class)).asType(MethodType.methodType(boolean.class, Object.class));
-            SET_ONCE = lookup.findVirtual(c, "setOnce", MethodType.methodType(void.class, Object.class)).asType(MethodType.methodType(void.class, Object.class, Object.class));
-            OR_ELSE_SET = lookup.findVirtual(c, "orElseSet", MethodType.methodType(Object.class, Object.class)).asType(MethodType.methodType(Object.class, Object.class, Object.class));
+            GET = MethodHandles.lookup().findVirtual(StableValue.class, "get", MethodType.methodType(Object.class));
         } catch (Throwable t) {
             throw new ExceptionInInitializerError(t);
         }
     }
 
-    private final Object hidden;
+    @Stable
+    private Object value;
 
     public StableValue() {
-        try {
-            this.hidden = CTOR.invokeExact();
-        } catch (Throwable t) {
-            throw new IllegalStateException("Failed to create StableValue", t);
-        }
     }
 
+    @ForceInline
     @SuppressWarnings("unchecked")
     public T get() {
-        try { return (T) GET.invokeExact(hidden); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        Object v = value;
+        if (v == null) {
+            throw new IllegalStateException("StableValue not initialized");
+        }
+        return v == NULL ? null : (T) v;
     }
 
+    @ForceInline
+    @SuppressWarnings("unchecked")
+    public T getAcquire() {
+        Object v = U.getReferenceAcquire(this, VALUE_OFFSET);
+        if (v == null) {
+            throw new IllegalStateException("StableValue not initialized");
+        }
+        return v == NULL ? null : (T) v;
+    }
+
+    @ForceInline
     public boolean isSet() {
-        try { return (boolean) IS_SET.invokeExact(hidden); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        return U.getReferenceAcquire(this, VALUE_OFFSET) != null;
     }
 
+    @ForceInline
     public void setOnce(T value) {
-        try { SET_ONCE.invokeExact(hidden, (Object) value); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        if (this.value != null) {
+            throw new IllegalStateException("StableValue already set");
+        }
+        setOnceSlow(value);
     }
 
+    private synchronized void setOnceSlow(T v) {
+        if (value != null) {
+            throw new IllegalStateException("StableValue already set");
+        }
+        U.putReferenceRelease(this, VALUE_OFFSET, (v == null) ? NULL : v);
+    }
+
+    @ForceInline
     @SuppressWarnings("unchecked")
     public T orElseSet(Supplier<? extends T> supplier) {
         if (supplier == null) throw new IllegalArgumentException("supplier is null");
-        try { return (T) OR_ELSE_SET.invokeExact(hidden, (Object) supplier); }
-        catch (RuntimeException | Error e) { throw e; }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        Object v = U.getReferenceAcquire(this, VALUE_OFFSET);
+        if (v != null) {
+            return v == NULL ? null : (T) v;
+        }
+        return computeSlow(supplier);
+    }
+
+    @SuppressWarnings("unchecked")
+    private synchronized T computeSlow(Supplier<? extends T> supplier) {
+        Object v = value;
+        if (v != null) {
+            return v == NULL ? null : (T) v;
+        }
+        T computed = supplier.get();
+        U.putReferenceRelease(this, VALUE_OFFSET, (computed == null) ? NULL : computed);
+        return computed;
     }
 
     public MethodHandle asMethodHandle() {
@@ -72,6 +95,6 @@ public final class StableValue<T> {
     }
 
     public MethodHandle getterHandle() {
-        return GET.bindTo(hidden);
+        return GET.bindTo(this);
     }
 }

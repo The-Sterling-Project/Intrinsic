@@ -1,15 +1,21 @@
 package intrinsic.stable;
 
+import intrinsic.Intrinsic;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 public class StableComprehensiveTest {
+    @BeforeAll
+    static void init() {
+        Intrinsic.initialize();
+    }
 
     @Test
     void concurrentStableValueInitialization() throws Exception {

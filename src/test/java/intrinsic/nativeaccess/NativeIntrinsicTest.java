@@ -30,7 +30,6 @@ public class NativeIntrinsicTest {
     @Test
     void enableNativeAccessDoesNotThrow() {
         NativeIntrinsicBinder.enableNativeAccess(NativeIntrinsicTest.class.getModule());
-        // On JDK 25 unnamed modules are enabled via all-unnamed path , this should at least not fail.
         assertNotNull(NativeIntrinsicTest.class.getModule());
     }
 
@@ -214,5 +213,78 @@ public class NativeIntrinsicTest {
         DefaultMethodOps ops = NativeIntrinsicBinder.create(DefaultMethodOps.class);
         assertEquals(15, ops.base(10));
         assertEquals(30, ops.doubled(10));
+    }
+
+    static class BoolArrayParamBind {
+        @NativeIntrinsic(symbol = "nope_bool_arr", fallback = "fb", critical = true, allowHeapAccess = true)
+        static int bad(boolean[] x) { return -1; }
+        static int fb(boolean[] x) { return x == null ? -1 : x.length; }
+    }
+
+    static class IntArrayReturnBind {
+        @NativeIntrinsic(symbol = "nope_arr_ret", fallback = "fb")
+        static int[] bad(int x) { return null; }
+        static int[] fb(int x) { return new int[]{x}; }
+    }
+
+    interface BoolArrayParamOps {
+        @NativeIntrinsic(symbol = "nope_bool_arr", fallback = "fb", critical = true, allowHeapAccess = true)
+        int bad(boolean[] x);
+        static int fb(boolean[] x) { return x == null ? -1 : x.length; }
+    }
+
+    interface IntArrayReturnOps {
+        @NativeIntrinsic(symbol = "nope_arr_ret", fallback = "fb")
+        int[] bad(int x);
+        static int[] fb(int x) { return new int[]{x}; }
+    }
+
+    interface PrimitiveArrayOps {
+        @NativeIntrinsic(symbol = "nope_b", fallback = "fbB", critical = true, allowHeapAccess = true)
+        int b(byte[] a);
+        @NativeIntrinsic(symbol = "nope_s", fallback = "fbS", critical = true, allowHeapAccess = true)
+        int s(short[] a);
+        @NativeIntrinsic(symbol = "nope_c", fallback = "fbC", critical = true, allowHeapAccess = true)
+        int c(char[] a);
+        @NativeIntrinsic(symbol = "nope_i", fallback = "fbI", critical = true, allowHeapAccess = true)
+        int i(int[] a);
+        @NativeIntrinsic(symbol = "nope_l", fallback = "fbL", critical = true, allowHeapAccess = true)
+        int l(long[] a);
+        @NativeIntrinsic(symbol = "nope_f", fallback = "fbF", critical = true, allowHeapAccess = true)
+        int f(float[] a);
+        @NativeIntrinsic(symbol = "nope_d", fallback = "fbD", critical = true, allowHeapAccess = true)
+        int d(double[] a);
+        static int fbB(byte[] a) { return a.length; }
+        static int fbS(short[] a) { return a.length; }
+        static int fbC(char[] a) { return a.length; }
+        static int fbI(int[] a) { return a.length; }
+        static int fbL(long[] a) { return a.length; }
+        static int fbF(float[] a) { return a.length; }
+        static int fbD(double[] a) { return a.length; }
+    }
+
+    @Test
+    void rejectsBooleanArrayParamsAndArrayReturnTypes() {
+        assertThrows(IllegalArgumentException.class,
+                () -> NativeIntrinsicBinder.bind(BoolArrayParamBind.class, "bad",
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS)));
+        assertThrows(IllegalArgumentException.class, () -> NativeIntrinsicBinder.create(BoolArrayParamOps.class));
+
+        assertThrows(IllegalArgumentException.class,
+                () -> NativeIntrinsicBinder.bind(IntArrayReturnBind.class, "bad",
+                        FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_INT)));
+        assertThrows(IllegalArgumentException.class, () -> NativeIntrinsicBinder.create(IntArrayReturnOps.class));
+    }
+
+    @Test
+    void primitiveArrayParameterTypesStillWork() {
+        PrimitiveArrayOps ops = NativeIntrinsicBinder.create(PrimitiveArrayOps.class);
+        assertEquals(2, ops.b(new byte[]{1, 2}));
+        assertEquals(2, ops.s(new short[]{1, 2}));
+        assertEquals(2, ops.c(new char[]{'a', 'b'}));
+        assertEquals(2, ops.i(new int[]{1, 2}));
+        assertEquals(2, ops.l(new long[]{1L, 2L}));
+        assertEquals(2, ops.f(new float[]{1f, 2f}));
+        assertEquals(2, ops.d(new double[]{1d, 2d}));
     }
 }

@@ -1,30 +1,105 @@
-# Automatically build the project and run any configured tests for every push
-# and submitted pull request. This can help catch issues that only occur on
-# certain platforms or Java versions, and provides a first line of defence
-# against bad commits.
-
 name: build
-on: [pull_request, push]
+
+on:
+  pull_request:
+  push:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            os: ubuntu-24.04
+          - name: Linux ARM64 (AArch64)
+            os: ubuntu-24.04-arm
+          - name: macOS ARM64
+            os: macos-latest
+          - name: Windows x64
+            os: windows-2025
+          - name: Windows 11 ARM64
+            os: windows-11-arm
+
     steps:
-      - name: checkout repository
+      - name: Checkout repository
         uses: actions/checkout@v6
-      - name: validate gradle wrapper
+
+      - name: Validate Gradle wrapper
         uses: gradle/actions/wrapper-validation@v6
-      - name: setup jdk
+
+      - name: Setup JDK 25
         uses: actions/setup-java@v5
         with:
           java-version: '25'
           distribution: 'microsoft'
-      - name: make gradle wrapper executable
+          cache: 'gradle'
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Install Clang (macOS)
+        if: runner.os == 'macOS'
+        run: which clang || brew install llvm
+
+      - name: Install Clang (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            winget install -e --id LLVM.LLVM --silent --accept-package-agreements --accept-source-agreements
+          }
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+          }
+
+      - name: Make Gradle wrapper executable
+        if: runner.os != 'Windows'
         run: chmod +x ./gradlew
-      - name: build
-        run: ./gradlew build
-      - name: capture build artifacts
+
+      - name: Ensure clang (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $clang = Get-Command clang -ErrorAction SilentlyContinue
+          if (-not $clang) {
+            Write-Host "clang not found, installing LLVM..."
+            if (Get-Command winget -ErrorAction SilentlyContinue) {
+              winget install -e --id LLVM.LLVM --silent --accept-package-agreements --accept-source-agreements
+            } elseif (Get-Command choco -ErrorAction SilentlyContinue) {
+              choco install llvm -y --no-progress
+            } else {
+              throw "Neither winget nor choco is available to install LLVM/clang"
+            }
+            $llvmBin = 'C:\Program Files\LLVM\bin'
+            if (Test-Path $llvmBin) {
+              $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:Path = "$llvmBin;$env:Path"
+            }
+          }
+          clang --version
+
+      - name: Build and test
+        shell: bash
+        run: ./gradlew build --info --stacktrace
+
+      - name: Upload build artifacts
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: Artifacts
+          name: artifacts-${{ matrix.os }}
           path: build/libs/
+          if-no-files-found: warn
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports-${{ matrix.os }}
+          path: |
+            build/test-results/test/
+            build/reports/tests/test/
+          if-no-files-found: warn

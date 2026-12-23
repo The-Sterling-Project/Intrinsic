@@ -1,10 +1,17 @@
 package intrinsic.stable;
 
+import intrinsic.Intrinsic;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 public class StableValueTest {
+    @BeforeAll
+    static void init() {
+        Intrinsic.initialize();
+    }
+
     @Test
     void stableValueSetsOnce() {
         StableValue<String> v = new StableValue<>();
