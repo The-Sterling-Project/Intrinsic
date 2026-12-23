@@ -5,7 +5,7 @@ Thanks for looking to contribute to Intrinsic.
 ## AI Policy
 
 - **Do not submit AI written code.** All code changes including scripts and Tests have to be human written.
-- **AI assisted documentation fixes are welcome.** Pull requests that use AI to fix typos, clarity, or accuracy in `README.md`, `DOCS.md`, or any other future documentation are fine since for documentation only , I did use AI ,  so it's fine , just double check that everything matches the actual code and be honest if you did use AI .
+- **AI assisted documentation fixes are welcome.** Pull requests that use AI to fix typos, clarity, or accuracy in `README.md`, `DOCS.md`, or any other future documentation are fine since for documentation only , I did use AI , so it's fine , just double check that everything matches the actual code and be honest if you did use AI .
 
 ## Code Style
 
