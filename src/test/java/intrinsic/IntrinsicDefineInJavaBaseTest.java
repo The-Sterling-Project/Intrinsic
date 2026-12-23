@@ -52,4 +52,20 @@ public class IntrinsicDefineInJavaBaseTest {
         MethodHandle mh = lookup.findStatic(hidden, "run", MethodType.methodType(int.class, int.class));
         assertEquals(44, (int) mh.invokeExact(42));
     }
+
+    @Test
+    void defineInJavaBaseCachedReusesLookup() {
+        MethodHandles.Lookup first = Intrinsic.defineInJavaBaseCached(Template.class);
+        MethodHandles.Lookup second = Intrinsic.defineInJavaBaseCached(Template.class);
+        assertNotNull(first);
+        assertSame(first, second);
+        assertSame(first.lookupClass(), second.lookupClass());
+    }
+
+    @Test
+    void invalidBytecodeRecordsLastDefineError() {
+        MethodHandles.Lookup lookup = Intrinsic.defineInJavaBase(new byte[]{1, 2, 3, 4});
+        assertNull(lookup);
+        assertNotNull(Intrinsic.lastDefineError());
+    }
 }

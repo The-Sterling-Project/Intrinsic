@@ -4,11 +4,18 @@ plugins {
 }
 
 repositories {
-	mavenCentral()
-	maven {
-		name = 'Fabric'
-		url = 'https://maven.fabricmc.net/'
+	exclusiveContent {
+		forRepository {
+			maven {
+				name = 'Fabric'
+				url = 'https://maven.fabricmc.net/'
+			}
+		}
+		filter {
+			includeGroup 'net.fabricmc'
+		}
 	}
+	mavenCentral()
 }
 
 dependencies {

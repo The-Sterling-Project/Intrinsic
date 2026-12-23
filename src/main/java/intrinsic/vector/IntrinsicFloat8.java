@@ -75,18 +75,41 @@ public final class IntrinsicFloat8 {
     @Stable
     private static final MethodHandle ADD_LOOP;
     @Stable
+    private static final MethodHandle SUB_LOOP;
+    @Stable
     private static final MethodHandle MUL_LOOP;
     @Stable
+    private static final MethodHandle MIN_LOOP;
+    @Stable
+    private static final MethodHandle MAX_LOOP;
+    @Stable
     private static final MethodHandle FMA_LOOP;
+    @Stable
+    private static final MethodHandle SUM_LOOP;
     private static final boolean AVAILABLE;
+    private static volatile Throwable initError;
+
+    private static final int OP_ADD = 0;
+    private static final int OP_SUB = 1;
+    private static final int OP_MUL = 2;
+    private static final int OP_MIN = 3;
+    private static final int OP_MAX = 4;
 
     static {
         MethodHandle addLoop = null;
+        MethodHandle subLoop = null;
         MethodHandle mulLoop = null;
+        MethodHandle minLoop = null;
+        MethodHandle maxLoop = null;
         MethodHandle fmaLoop = null;
+        MethodHandle sumLoop = null;
         boolean available = false;
+        Throwable error = null;
         try {
-            intrinsic.Intrinsic.initialize();
+            ClassLoader cl = IntrinsicFloat8.class.getClassLoader();
+            if (cl != null) {
+                Class.forName("intrinsic.Intrinsic", true, cl).getMethod("initialize").invoke(null);
+            }
             Field implField = MethodHandles.Lookup.class.getDeclaredField("IMPL_LOOKUP");
             MethodHandles.Lookup implLookup = (MethodHandles.Lookup) intrinsic.internal.misc.Unsafe.getReferenceVolatile(
                     intrinsic.internal.misc.Unsafe.staticFieldBase(implField),
@@ -94,7 +117,10 @@ public final class IntrinsicFloat8 {
             Class<?> vectorSupport = Class.forName("jdk.internal.vm.vector.VectorSupport", false, null);
             MethodHandles.Lookup vsLookup = implLookup.in(vectorSupport);
             int opAdd = staticInt(vectorSupport, "VECTOR_OP_ADD");
+            int opSub = staticIntOrDefault(vectorSupport, "VECTOR_OP_SUB", -1);
             int opMul = staticInt(vectorSupport, "VECTOR_OP_MUL");
+            int opMin = staticIntOrDefault(vectorSupport, "VECTOR_OP_MIN", -1);
+            int opMax = staticIntOrDefault(vectorSupport, "VECTOR_OP_MAX", -1);
             int opFma = staticInt(vectorSupport, "VECTOR_OP_FMA");
             MethodTypeDesc loadDesc = findDescriptor(vectorSupport, "load", 10);
             MethodTypeDesc storeDesc = findDescriptor(vectorSupport, "store", 10);
@@ -106,28 +132,41 @@ public final class IntrinsicFloat8 {
             MethodTypeDesc ternarySam = findSam("jdk.internal.vm.vector.VectorSupport$TernaryOperation", "apply", 4);
             Class<?> payloadClass = vsLookup.defineClass(generatePayload());
             Class<?> opsClass = vsLookup.defineClass(generateOps(
-                    opAdd, opMul, opFma,
+                    opAdd, opSub, opMul, opMin, opMax, opFma,
                     loadDesc, storeDesc, binaryDesc, ternaryDesc,
                     loadSam, storeSam, binarySam, ternarySam));
             vsLookup.ensureInitialized(payloadClass);
             vsLookup.ensureInitialized(opsClass);
             MethodHandles.Lookup opsLookup = implLookup.in(opsClass);
-            addLoop = opsLookup.findStatic(opsClass, "addLoop", MethodType.methodType(void.class, long.class,
-                    long.class, long.class, int.class));
-            mulLoop = opsLookup.findStatic(opsClass, "mulLoop", MethodType.methodType(void.class, long.class,
-                    long.class, long.class, int.class));
+            MethodType binType = MethodType.methodType(void.class, long.class, long.class, long.class, int.class);
+            addLoop = opsLookup.findStatic(opsClass, "addLoop", binType);
+            if (opSub >= 0) subLoop = opsLookup.findStatic(opsClass, "subLoop", binType);
+            mulLoop = opsLookup.findStatic(opsClass, "mulLoop", binType);
+            if (opMin >= 0) minLoop = opsLookup.findStatic(opsClass, "minLoop", binType);
+            if (opMax >= 0) maxLoop = opsLookup.findStatic(opsClass, "maxLoop", binType);
             fmaLoop = opsLookup.findStatic(opsClass, "fmaLoop", MethodType.methodType(void.class, long.class,
                     long.class, long.class, long.class, int.class));
+            sumLoop = opsLookup.findStatic(opsClass, "sum", MethodType.methodType(float.class, long.class, int.class));
             available = true;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            error = t;
         }
         ADD_LOOP = addLoop;
+        SUB_LOOP = subLoop;
         MUL_LOOP = mulLoop;
+        MIN_LOOP = minLoop;
+        MAX_LOOP = maxLoop;
         FMA_LOOP = fmaLoop;
+        SUM_LOOP = sumLoop;
         AVAILABLE = available;
+        initError = error;
     }
 
     private IntrinsicFloat8() {
+    }
+
+    public static Throwable initializationError() {
+        return initError;
     }
 
     
@@ -150,6 +189,19 @@ public final class IntrinsicFloat8 {
         }
     }
 
+    @ForceInline
+    public static void subLoop(long addrA, long addrB, long addrOut, int count) {
+        if (SUB_LOOP == null) {
+            scalarSub(addrA, addrB, addrOut, count);
+            return;
+        }
+        try {
+            SUB_LOOP.invokeExact(addrA, addrB, addrOut, count);
+        } catch (Throwable t) {
+            throw new IllegalStateException("Float8 subLoop failed", t);
+        }
+    }
+
     
     @ForceInline
     public static void mulLoop(long addrA, long addrB, long addrOut, int count) {
@@ -161,6 +213,32 @@ public final class IntrinsicFloat8 {
             MUL_LOOP.invokeExact(addrA, addrB, addrOut, count);
         } catch (Throwable t) {
             throw new IllegalStateException("Float8 mulLoop failed", t);
+        }
+    }
+
+    @ForceInline
+    public static void minLoop(long addrA, long addrB, long addrOut, int count) {
+        if (MIN_LOOP == null) {
+            scalarMin(addrA, addrB, addrOut, count);
+            return;
+        }
+        try {
+            MIN_LOOP.invokeExact(addrA, addrB, addrOut, count);
+        } catch (Throwable t) {
+            throw new IllegalStateException("Float8 minLoop failed", t);
+        }
+    }
+
+    @ForceInline
+    public static void maxLoop(long addrA, long addrB, long addrOut, int count) {
+        if (MAX_LOOP == null) {
+            scalarMax(addrA, addrB, addrOut, count);
+            return;
+        }
+        try {
+            MAX_LOOP.invokeExact(addrA, addrB, addrOut, count);
+        } catch (Throwable t) {
+            throw new IllegalStateException("Float8 maxLoop failed", t);
         }
     }
 
@@ -179,11 +257,33 @@ public final class IntrinsicFloat8 {
     }
 
     @ForceInline
+    public static float sum(long addr, int count) {
+        if (SUM_LOOP == null) {
+            return scalarSum(addr, count);
+        }
+        try {
+            return (float) SUM_LOOP.invokeExact(addr, count);
+        } catch (Throwable t) {
+            throw new IllegalStateException("Float8 sum failed", t);
+        }
+    }
+
+    @ForceInline
     private static void scalarAdd(long addrA, long addrB, long addrOut, int count) {
         for (int i = 0; i < count; i++) {
             long offset = (long) i * Float.BYTES;
             float value = intrinsic.internal.misc.Unsafe.getFloat(addrA + offset)
                     + intrinsic.internal.misc.Unsafe.getFloat(addrB + offset);
+            intrinsic.internal.misc.Unsafe.putFloat(addrOut + offset, value);
+        }
+    }
+
+    @ForceInline
+    private static void scalarSub(long addrA, long addrB, long addrOut, int count) {
+        for (int i = 0; i < count; i++) {
+            long offset = (long) i * Float.BYTES;
+            float value = intrinsic.internal.misc.Unsafe.getFloat(addrA + offset)
+                    - intrinsic.internal.misc.Unsafe.getFloat(addrB + offset);
             intrinsic.internal.misc.Unsafe.putFloat(addrOut + offset, value);
         }
     }
@@ -199,6 +299,26 @@ public final class IntrinsicFloat8 {
     }
 
     @ForceInline
+    private static void scalarMin(long addrA, long addrB, long addrOut, int count) {
+        for (int i = 0; i < count; i++) {
+            long offset = (long) i * Float.BYTES;
+            float value = Math.min(intrinsic.internal.misc.Unsafe.getFloat(addrA + offset),
+                    intrinsic.internal.misc.Unsafe.getFloat(addrB + offset));
+            intrinsic.internal.misc.Unsafe.putFloat(addrOut + offset, value);
+        }
+    }
+
+    @ForceInline
+    private static void scalarMax(long addrA, long addrB, long addrOut, int count) {
+        for (int i = 0; i < count; i++) {
+            long offset = (long) i * Float.BYTES;
+            float value = Math.max(intrinsic.internal.misc.Unsafe.getFloat(addrA + offset),
+                    intrinsic.internal.misc.Unsafe.getFloat(addrB + offset));
+            intrinsic.internal.misc.Unsafe.putFloat(addrOut + offset, value);
+        }
+    }
+
+    @ForceInline
     private static void scalarFma(long addrA, long addrB, long addrC, long addrOut, int count) {
         for (int i = 0; i < count; i++) {
             long offset = (long) i * Float.BYTES;
@@ -207,6 +327,15 @@ public final class IntrinsicFloat8 {
                     intrinsic.internal.misc.Unsafe.getFloat(addrC + offset));
             intrinsic.internal.misc.Unsafe.putFloat(addrOut + offset, value);
         }
+    }
+
+    @ForceInline
+    private static float scalarSum(long addr, int count) {
+        float acc = 0.0f;
+        for (int i = 0; i < count; i++) {
+            acc += intrinsic.internal.misc.Unsafe.getFloat(addr + (long) i * Float.BYTES);
+        }
+        return acc;
     }
 
     private static void annotateForceInline(MethodBuilder mb) {
@@ -268,7 +397,7 @@ public final class IntrinsicFloat8 {
     }
 
     private static byte[] generateOps(
-            int opAdd, int opMul, int opFma,
+            int opAdd, int opSub, int opMul, int opMin, int opMax, int opFma,
             MethodTypeDesc loadDesc, MethodTypeDesc storeDesc,
             MethodTypeDesc binaryDesc, MethodTypeDesc ternaryDesc,
             MethodTypeDesc loadSam, MethodTypeDesc storeSam,
@@ -287,7 +416,10 @@ public final class IntrinsicFloat8 {
             });
             addIntConstant(cb, "LENGTH", LANES);
             addIntConstant(cb, "VECTOR_OP_ADD", opAdd);
+            if (opSub >= 0) addIntConstant(cb, "VECTOR_OP_SUB", opSub);
             addIntConstant(cb, "VECTOR_OP_MUL", opMul);
+            if (opMin >= 0) addIntConstant(cb, "VECTOR_OP_MIN", opMin);
+            if (opMax >= 0) addIntConstant(cb, "VECTOR_OP_MAX", opMax);
             addIntConstant(cb, "VECTOR_OP_FMA", opFma);
 
             cb.withMethod("<clinit>", MTD_VOID, ClassFile.ACC_STATIC, mb -> {
@@ -310,87 +442,83 @@ public final class IntrinsicFloat8 {
                 });
             });
 
-            cb.withMethod("addLoop", MethodTypeDesc.of(CD_VOID, CD_LONG, CD_LONG, CD_LONG, CD_INT),
+            addBinaryLoop(cb, "addLoop", "VECTOR_OP_ADD", "addImpl", OP_ADD, loadDesc, storeDesc, binaryDesc, loadSam, storeSam, binarySam);
+            if (opSub >= 0) {
+                addBinaryLoop(cb, "subLoop", "VECTOR_OP_SUB", "subImpl", OP_SUB, loadDesc, storeDesc, binaryDesc, loadSam, storeSam, binarySam);
+            }
+            addBinaryLoop(cb, "mulLoop", "VECTOR_OP_MUL", "mulImpl", OP_MUL, loadDesc, storeDesc, binaryDesc, loadSam, storeSam, binarySam);
+            if (opMin >= 0) {
+                addBinaryLoop(cb, "minLoop", "VECTOR_OP_MIN", "minImpl", OP_MIN, loadDesc, storeDesc, binaryDesc, loadSam, storeSam, binarySam);
+            }
+            if (opMax >= 0) {
+                addBinaryLoop(cb, "maxLoop", "VECTOR_OP_MAX", "maxImpl", OP_MAX, loadDesc, storeDesc, binaryDesc, loadSam, storeSam, binarySam);
+            }
+
+            cb.withMethod("sum", MethodTypeDesc.of(CD_FLOAT, CD_LONG, CD_INT),
                     ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, mb -> {
                         annotateForceInline(mb);
                         mb.withCode(code -> {
-                            Label vectorLoop = code.newLabel();
-                            Label tailStart = code.newLabel();
+                            Label noVec = code.newLabel();
+                            Label vecLoop = code.newLabel();
+                            Label vecDone = code.newLabel();
+                            Label tailLoop = code.newLabel();
                             Label done = code.newLabel();
+
                             code.iconst_0();
-                            code.istore(7);
-                            code.labelBinding(vectorLoop);
-                            code.iload(6);
-                            code.iload(7);
+                            code.istore(3);
+                            code.fconst_0();
+                            code.fstore(4);
+                            code.iload(2);
+                            code.loadConstant(LANES);
+                            code.if_icmplt(noVec);
+
+                            code.lconst_0();
+                            code.lstore(5);
+                            emitLoad(code, 0, 5, 7, loadDesc, loadSam);
+                            code.loadConstant(LANES);
+                            code.istore(3);
+
+                            code.labelBinding(vecLoop);
+                            code.iload(2);
+                            code.iload(3);
                             code.isub();
                             code.loadConstant(LANES);
-                            code.if_icmplt(tailStart);
-                            emitIndexOffset(code, 7, 8);
-                            emitLoad(code, 0, 8, 10, loadDesc, loadSam);
-                            emitLoad(code, 2, 8, 11, loadDesc, loadSam);
-                            emitBinary(code, "VECTOR_OP_ADD", 10, 11, 12, binaryDesc, binarySam, "addImpl");
-                            emitStore(code, 4, 8, 12, storeDesc, storeSam);
-                            code.iinc(7, LANES);
-                            code.goto_(vectorLoop);
-                            code.labelBinding(tailStart);
-                            Label tailLoop = code.newLabel();
+                            code.if_icmplt(vecDone);
+                            emitIndexOffset(code, 3, 5);
+                            emitLoad(code, 0, 5, 8, loadDesc, loadSam);
+                            emitBinary(code, "VECTOR_OP_ADD", 7, 8, 7, binaryDesc, binarySam, "addImpl");
+                            code.iinc(3, LANES);
+                            code.goto_(vecLoop);
+
+                            code.labelBinding(vecDone);
+                            code.aload(7);
+                            code.invokevirtual(CD_PAYLOAD, "vec", MTD_PAYLOAD_VEC);
+                            code.astore(9);
+                            for (int lane = 0; lane < LANES; lane++) {
+                                code.fload(4);
+                                code.aload(9);
+                                code.loadConstant(lane);
+                                code.faload();
+                                code.fadd();
+                                code.fstore(4);
+                            }
+
+                            code.labelBinding(noVec);
                             code.labelBinding(tailLoop);
-                            code.iload(7);
-                            code.iload(6);
+                            code.iload(3);
+                            code.iload(2);
                             code.if_icmpge(done);
-                            emitScalarAddress(code, 4, 7);
-                            emitScalarAddress(code, 0, 7);
-                            code.invokevirtual(CD_UNSAFE, "getFloat", MTD_UNSAFE_GET_FLOAT);
-                            emitScalarAddress(code, 2, 7);
+                            code.fload(4);
+                            emitScalarAddress(code, 0, 3);
                             code.invokevirtual(CD_UNSAFE, "getFloat", MTD_UNSAFE_GET_FLOAT);
                             code.fadd();
-                            code.invokevirtual(CD_UNSAFE, "putFloat", MTD_UNSAFE_PUT_FLOAT);
-                            code.iinc(7, 1);
+                            code.fstore(4);
+                            code.iinc(3, 1);
                             code.goto_(tailLoop);
-                            code.labelBinding(done);
-                            code.return_(TypeKind.VOID);
-                        });
-                    });
 
-            cb.withMethod("mulLoop", MethodTypeDesc.of(CD_VOID, CD_LONG, CD_LONG, CD_LONG, CD_INT),
-                    ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, mb -> {
-                        annotateForceInline(mb);
-                        mb.withCode(code -> {
-                            Label vectorLoop = code.newLabel();
-                            Label tailStart = code.newLabel();
-                            Label done = code.newLabel();
-                            code.iconst_0();
-                            code.istore(7);
-                            code.labelBinding(vectorLoop);
-                            code.iload(6);
-                            code.iload(7);
-                            code.isub();
-                            code.loadConstant(LANES);
-                            code.if_icmplt(tailStart);
-                            emitIndexOffset(code, 7, 8);
-                            emitLoad(code, 0, 8, 10, loadDesc, loadSam);
-                            emitLoad(code, 2, 8, 11, loadDesc, loadSam);
-                            emitBinary(code, "VECTOR_OP_MUL", 10, 11, 12, binaryDesc, binarySam, "mulImpl");
-                            emitStore(code, 4, 8, 12, storeDesc, storeSam);
-                            code.iinc(7, LANES);
-                            code.goto_(vectorLoop);
-                            code.labelBinding(tailStart);
-                            Label tailLoop = code.newLabel();
-                            code.labelBinding(tailLoop);
-                            code.iload(7);
-                            code.iload(6);
-                            code.if_icmpge(done);
-                            emitScalarAddress(code, 4, 7);
-                            emitScalarAddress(code, 0, 7);
-                            code.invokevirtual(CD_UNSAFE, "getFloat", MTD_UNSAFE_GET_FLOAT);
-                            emitScalarAddress(code, 2, 7);
-                            code.invokevirtual(CD_UNSAFE, "getFloat", MTD_UNSAFE_GET_FLOAT);
-                            code.fmul();
-                            code.invokevirtual(CD_UNSAFE, "putFloat", MTD_UNSAFE_PUT_FLOAT);
-                            code.iinc(7, 1);
-                            code.goto_(tailLoop);
                             code.labelBinding(done);
-                            code.return_(TypeKind.VOID);
+                            code.fload(4);
+                            code.freturn();
                         });
                     });
 
@@ -447,10 +575,70 @@ public final class IntrinsicFloat8 {
 
             addLoadImpl(cb, loadSam);
             addStoreImpl(cb, storeSam);
-            addBinaryImpl(cb, "addImpl", binarySam, false);
-            addBinaryImpl(cb, "mulImpl", binarySam, true);
+            addBinaryImpl(cb, "addImpl", binarySam, OP_ADD);
+            if (opSub >= 0) addBinaryImpl(cb, "subImpl", binarySam, OP_SUB);
+            addBinaryImpl(cb, "mulImpl", binarySam, OP_MUL);
+            if (opMin >= 0) addBinaryImpl(cb, "minImpl", binarySam, OP_MIN);
+            if (opMax >= 0) addBinaryImpl(cb, "maxImpl", binarySam, OP_MAX);
             addTernaryImpl(cb, "fmaImpl", ternarySam);
         });
+    }
+
+    private static void addBinaryLoop(ClassBuilder cb, String methodName, String opField, String implName, int opKind,
+                                      MethodTypeDesc loadDesc, MethodTypeDesc storeDesc, MethodTypeDesc binaryDesc,
+                                      MethodTypeDesc loadSam, MethodTypeDesc storeSam, MethodTypeDesc binarySam) {
+        cb.withMethod(methodName, MethodTypeDesc.of(CD_VOID, CD_LONG, CD_LONG, CD_LONG, CD_INT),
+                ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, mb -> {
+                    annotateForceInline(mb);
+                    mb.withCode(code -> {
+                        Label vectorLoop = code.newLabel();
+                        Label tailStart = code.newLabel();
+                        Label done = code.newLabel();
+                        code.iconst_0();
+                        code.istore(7);
+                        code.labelBinding(vectorLoop);
+                        code.iload(6);
+                        code.iload(7);
+                        code.isub();
+                        code.loadConstant(LANES);
+                        code.if_icmplt(tailStart);
+                        emitIndexOffset(code, 7, 8);
+                        emitLoad(code, 0, 8, 10, loadDesc, loadSam);
+                        emitLoad(code, 2, 8, 11, loadDesc, loadSam);
+                        emitBinary(code, opField, 10, 11, 12, binaryDesc, binarySam, implName);
+                        emitStore(code, 4, 8, 12, storeDesc, storeSam);
+                        code.iinc(7, LANES);
+                        code.goto_(vectorLoop);
+                        code.labelBinding(tailStart);
+                        Label tailLoop = code.newLabel();
+                        code.labelBinding(tailLoop);
+                        code.iload(7);
+                        code.iload(6);
+                        code.if_icmpge(done);
+                        emitScalarAddress(code, 4, 7);
+                        emitScalarAddress(code, 0, 7);
+                        code.invokevirtual(CD_UNSAFE, "getFloat", MTD_UNSAFE_GET_FLOAT);
+                        emitScalarAddress(code, 2, 7);
+                        code.invokevirtual(CD_UNSAFE, "getFloat", MTD_UNSAFE_GET_FLOAT);
+                        emitBinaryScalarOp(code, opKind);
+                        code.invokevirtual(CD_UNSAFE, "putFloat", MTD_UNSAFE_PUT_FLOAT);
+                        code.iinc(7, 1);
+                        code.goto_(tailLoop);
+                        code.labelBinding(done);
+                        code.return_(TypeKind.VOID);
+                    });
+                });
+    }
+
+    private static void emitBinaryScalarOp(CodeBuilder code, int opKind) {
+        switch (opKind) {
+            case OP_ADD -> code.fadd();
+            case OP_SUB -> code.fsub();
+            case OP_MUL -> code.fmul();
+            case OP_MIN -> code.invokestatic(CD_MATH, "min", MethodTypeDesc.of(CD_FLOAT, CD_FLOAT, CD_FLOAT));
+            case OP_MAX -> code.invokestatic(CD_MATH, "max", MethodTypeDesc.of(CD_FLOAT, CD_FLOAT, CD_FLOAT));
+            default -> throw new IllegalArgumentException("Unknown opKind: " + opKind);
+        }
     }
 
     private static void emitIndexOffset(CodeBuilder code, int indexSlot, long offsetSlot) {
@@ -613,7 +801,7 @@ public final class IntrinsicFloat8 {
         });
     }
 
-    private static void addBinaryImpl(ClassBuilder cb, String name, MethodTypeDesc samDesc, boolean mul) {
+    private static void addBinaryImpl(ClassBuilder cb, String name, MethodTypeDesc samDesc, int opKind) {
         cb.withMethod(name, samDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC, mb -> {
             annotateForceInline(mb);
             mb.withCode(code -> {
@@ -637,11 +825,7 @@ public final class IntrinsicFloat8 {
                     code.aload(4);
                     code.loadConstant(i);
                     code.faload();
-                    if (mul) {
-                        code.fmul();
-                    } else {
-                        code.fadd();
-                    }
+                    emitBinaryScalarOp(code, opKind);
                     code.fastore();
                 }
                 code.new_(CD_PAYLOAD);
@@ -715,6 +899,14 @@ public final class IntrinsicFloat8 {
         return intrinsic.internal.misc.Unsafe.getInt(
                 intrinsic.internal.misc.Unsafe.staticFieldBase(field),
                 intrinsic.internal.misc.Unsafe.staticFieldOffset(field));
+    }
+
+    private static int staticIntOrDefault(Class<?> owner, String name, int fallback) {
+        try {
+            return staticInt(owner, name);
+        } catch (Throwable ignored) {
+            return fallback;
+        }
     }
 
     private static MethodTypeDesc findDescriptor(Class<?> owner, String name, int paramCount)

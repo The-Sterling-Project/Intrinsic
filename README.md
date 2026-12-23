@@ -1,97 +1,66 @@
 # Intrinsic
 
-Library for Java 25+ that gives mods access to a few JDK internals without runtime `--add-exports` / `--add-modules` flags. It ships a bootstrap-defined `intrinsic.internal.misc.Unsafe` wrapper, helpers for defining hidden classes with VM annotation access, and `IntrinsicFloat8` (8 lane off-heap float SIMD with scalar fallback).
+A small Java 25 library for accessing normally restricted JDK features (off heap `Unsafe`, `@ForceInline`/`@Stable`/`@Contended` hidden classes, lazy `@Stable` containers, FFM native calls, and SIMD) without runtime `--add-exports`, `--add-modules`, or `--enable-native-access` flags.
 
-## Features
+For more details , see **[DOCS.md](DOCS.md)**.
 
-- Bootstrap-defined `intrinsic.internal.misc.Unsafe` (`@ForceInline` static wrappers over `jdk.internal.misc.Unsafe`).
-- `IntrinsicFloat8`: off-heap 8-float `add`/`mul`/`fma` loops via runtime-generated `VectorSupport` classes, with scalar tail/fallback.
-- `Intrinsic.defineInJavaBase(...)`: remap a template into `java.lang.invoke` / `java.base` with `ACCESS_VM_ANNOTATIONS` (`@ForceInline`, `@Stable`, `@Contended`).
-- `Intrinsic.loadPrivileged(...)` / `definePrivilegedHiddenClass(...)`: define hidden classes through `IMPL_LOOKUP` with VM annotation access.
-- No runtime JVM flags needed.
+## Install
 
-## Start
-
-Add Intrinsic as a dependency in your mod's `fabric.mod.json`:
-
+**Fabric** (`fabric.mod.json`):
 ```json
 {
   "depends": {
     "fabricloader": ">=0.20.1",
-    "minecraft": "~26.4.1",
+    "minecraft": "*",
     "java": ">=25",
     "intrinsic": "*"
   }
 }
 ```
 
-Define a template class in `java.base` with VM annotation access:
+**NeoForge:** Intrinsic ships `META-INF/neoforge.mods.toml` (`lowcodefml`). Because `lowcodefml` has no prelaunch hook, call `Intrinsic.initialize()` before touching `Unsafe` or `IntrinsicFloat8` directly.
 
-```java
-MethodHandles.Lookup lookup = Intrinsic.defineInJavaBase(MyTemplate.class);
-int result = (int) lookup.findStatic(lookup.lookupClass(), "run", MethodType.methodType(int.class))
-        .invokeExact();
-```
-
-Compile time edge case: if your template uses `@ForceInline`, `@Stable`, or `@Contended` directly, `javac` needs `--add-exports java.base/jdk.internal.vm.annotation=ALL-UNNAMED`.
-
-Lambdas inside the template are fine. Separate nested/inner helper classes are not name-discoverable as hidden classes (see [DOCS.md](DOCS.md)).
-
-## Standalone Java (Non-Fabric)
-
-The JAR is also a normal Java 25 library. You don't need Fabric Loader, `fabric.mod.json`, or `PreLaunchEntrypoint` for plain Java usage.
-
-Gradle:
-
+**Gradle (JitPack):**
 ```kotlin
+repositories {
+    maven("https://jitpack.io")
+}
+
 dependencies {
-    implementation("com.intrinsic:intrinsic:0.1.0")
+    implementation("com.github.The-Sterling-Project:Intrinsic:v0.2.0")
 }
 ```
 
-For local testing you can also use `mavenLocal()` after `./gradlew publishToMavenLocal --offline`, or use the built JAR directly.
+For local testing after `./gradlew publishToMavenLocal --offline`, use `mavenLocal()` with `com.intrinsic:intrinsic:0.2.0`.
 
-In plain Java, call `Intrinsic.initialize()` yourself before using the APIs. If you call from reflective/dynamic contexts, prefer `Intrinsic.unlockModule(MyClass.class.getModule())` over `Intrinsic.unlock()` because `unlock()` is caller-sensitive.
+## Quick Start
 
 ```java
-import intrinsic.Intrinsic;
-import intrinsic.internal.misc.Unsafe;
-import intrinsic.vector.IntrinsicFloat8;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
+Intrinsic.initialize(); // automatic on Fabric preLaunch
 
-Intrinsic.initialize();
+// 1. Bootstrap-trusted Unsafe wrapper
+long addr = Unsafe.allocateMemory(16L);
+Unsafe.putInt(addr, 42);
+Unsafe.freeMemory(addr);
 
-long address = Unsafe.allocateMemory(16L);
-try {
-    Unsafe.putInt(address, 1234);
-    int value = Unsafe.getInt(address);
-} finally {
-    Unsafe.freeMemory(address);
-}
+// 2. Define a template class in java.base (supports @ForceInline, @Stable, @Contended)
+MethodHandle run = Intrinsic.bindStatic(MyTemplate.class, "run");
 
+// 3. Lazy @Stable value
+StableInt value = new StableInt();
+int x = value.orElseSet(() -> 42);
+
+// 4. Off heap 8 lane float SIMD
 IntrinsicFloat8.addLoop(srcA, srcB, dst, count);
-
-MethodHandles.Lookup lookup = Intrinsic.defineInJavaBase(MyTemplate.class);
-Class<?> hidden = lookup.lookupClass();
 ```
-
-## JVM Compatibility
-
-| JVM | Behavior |
-| --- | --- |
-| HotSpot JDK 25-27 | Full support (bootstrap Unsafe, module unlocks, hidden-class VM annotations, `VectorSupport` SIMD when available) |
-| Non-HotSpot JVMs (e.g. GraalVM/OpenJ9) | Graceful fallback where possible (guarded init/unlock, scalar `IntrinsicFloat8` when vector setup isn't available) |
 
 ## Building
 
 ```bash
-./gradlew build --offline
+./gradlew build test --offline
 ```
 
-Regenerate the `Unsafe` wrapper source with `intrinsic.gen.UnsafeWrapperGenerator` (source: `src/generator/java/intrinsic/gen/UnsafeWrapperGenerator.java`, output: `src/main/java/intrinsic/internal/misc/Unsafe.java`). The generator reflects `jdk.internal.misc.Unsafe` and emits the bootstrap wrapper class.
-
-See [DOCS.md](DOCS.md) for more details, or the [wiki](https://github.com/The-Sterling-Project/Intrinsic/wiki).
+See [DOCS.md](DOCS.md) for everything else, [CONTRIBUTING.md](CONTRIBUTING.md) for contribution rules, or the [wiki](https://github.com/The-Sterling-Project/Intrinsic/wiki).
 
 ## License
 

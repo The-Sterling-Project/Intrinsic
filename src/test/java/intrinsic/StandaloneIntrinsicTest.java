@@ -34,6 +34,8 @@ public class StandaloneIntrinsicTest {
             Unsafe.freeMemory(address);
         }
 
+        assertTrue(IntrinsicFloat8.isVectorSupportAvailable(),
+                () -> "IntrinsicFloat8 vector init failed: " + IntrinsicFloat8.initializationError());
         int count = 9;
         long bytes = (long) count * Float.BYTES;
         long a = Unsafe.allocateMemory(bytes);
@@ -51,6 +53,22 @@ public class StandaloneIntrinsicTest {
             for (int i = 0; i < count; i++) {
                 assertEquals(Math.fma(i, 2f, 1f), Unsafe.getFloat(out + (long) i * Float.BYTES));
             }
+            IntrinsicFloat8.subLoop(a, b, out, count);
+            for (int i = 0; i < count; i++) {
+                assertEquals(i - 2f, Unsafe.getFloat(out + (long) i * Float.BYTES));
+            }
+            IntrinsicFloat8.minLoop(a, b, out, count);
+            for (int i = 0; i < count; i++) {
+                assertEquals(Math.min(i, 2f), Unsafe.getFloat(out + (long) i * Float.BYTES));
+            }
+            IntrinsicFloat8.maxLoop(a, b, out, count);
+            for (int i = 0; i < count; i++) {
+                assertEquals(Math.max(i, 2f), Unsafe.getFloat(out + (long) i * Float.BYTES));
+            }
+            assertEquals(0f, IntrinsicFloat8.sum(a, 0));
+            assertEquals(0f + 1f + 2f + 3f + 4f, IntrinsicFloat8.sum(a, 5));
+            assertEquals(28f, IntrinsicFloat8.sum(a, 8));
+            assertEquals(36f, IntrinsicFloat8.sum(a, count));
         } finally {
             Unsafe.freeMemory(a);
             Unsafe.freeMemory(b);

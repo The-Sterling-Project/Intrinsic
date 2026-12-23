@@ -1,8 +1,19 @@
 package intrinsic;
 
 import java.io.InputStream;
+import java.lang.classfile.Annotation;
+import java.lang.classfile.AnnotationElement;
+import java.lang.classfile.AnnotationValue;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
+import java.lang.classfile.FieldModel;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.attribute.RuntimeInvisibleAnnotationsAttribute;
+import java.lang.classfile.attribute.RuntimeInvisibleParameterAnnotationsAttribute;
+import java.lang.classfile.attribute.RuntimeInvisibleTypeAnnotationsAttribute;
+import java.lang.classfile.attribute.RuntimeVisibleAnnotationsAttribute;
+import java.lang.classfile.attribute.RuntimeVisibleParameterAnnotationsAttribute;
+import java.lang.classfile.attribute.RuntimeVisibleTypeAnnotationsAttribute;
 import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -11,6 +22,9 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.security.ProtectionDomain;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import jdk.internal.classfile.components.ClassRemapper;
 
@@ -41,6 +55,29 @@ public final class Intrinsic {
     private static volatile boolean initialized;
     private static volatile Module bootstrapUnsafeModule;
     private static volatile Module bootstrapFloat8Module;
+    private static final boolean DEBUG = Boolean.getBoolean("intrinsic.debug");
+    private static volatile Throwable initError;
+    private static volatile Throwable lastDefineError;
+    private static final ClassValue<MethodHandles.Lookup> JAVA_BASE_CACHE = new ClassValue<>() {
+        @Override
+        protected MethodHandles.Lookup computeValue(Class<?> type) {
+            MethodHandles.Lookup lookup = defineInJavaBase(type);
+            if (lookup == null) {
+                throw new DefineCacheMiss();
+            }
+            return lookup;
+        }
+    };
+
+    private static final class DefineCacheMiss extends RuntimeException {
+        DefineCacheMiss() {
+            super(null, null, false, false);
+        }
+    }
+    private static final Map<String, String> VM_ANNOTATION_MIRRORS = Map.of(
+            "Lintrinsic/annotation/ForceInline;", "Ljdk/internal/vm/annotation/ForceInline;",
+            "Lintrinsic/annotation/Stable;", "Ljdk/internal/vm/annotation/Stable;",
+            "Lintrinsic/annotation/Contended;", "Ljdk/internal/vm/annotation/Contended;");
 
     static {
         IMPL_LOOKUP = lookupImplLookup();
@@ -98,9 +135,32 @@ public final class Intrinsic {
                         }
                     }
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                if (initError == null) {
+                    initError = t;
+                }
             }
             initialized = true;
+        }
+    }
+
+    static Throwable initializationError() {
+        return initError;
+    }
+
+    public static Throwable lastDefineError() {
+        return lastDefineError;
+    }
+
+    public static MethodHandles.Lookup defineInJavaBaseCached(Class<?> templateClass) {
+        initialize();
+        if (templateClass == null) {
+            return null;
+        }
+        try {
+            return JAVA_BASE_CACHE.get(templateClass);
+        } catch (DefineCacheMiss ignored) {
+            return null;
         }
     }
 
@@ -117,7 +177,8 @@ public final class Intrinsic {
             }
             MethodHandles.Lookup lookup = definePrivilegedHiddenClass(templateClass, in.readAllBytes());
             return lookup == null ? null : lookup.lookupClass();
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            lastDefineError = t;
             return null;
         }
     }
@@ -125,6 +186,19 @@ public final class Intrinsic {
 
     public static MethodHandles.Lookup definePrivilegedHiddenClass(Class<?> hostClass, byte[] classBytes) {
         initialize();
+        if (hostClass == null || classBytes == null) {
+            return null;
+        }
+        try {
+            byte[] rewritten = rewriteVmAnnotationMirrors(classBytes);
+            return definePrivilegedHiddenClassRaw(hostClass, rewritten);
+        } catch (Throwable t) {
+            lastDefineError = t;
+            return null;
+        }
+    }
+
+    private static MethodHandles.Lookup definePrivilegedHiddenClassRaw(Class<?> hostClass, byte[] classBytes) {
         if (hostClass == null || classBytes == null
                 || MAKE_HIDDEN_CLASS_DEFINER == null
                 || DEFAULT_DUMPER == null
@@ -139,7 +213,8 @@ public final class Intrinsic {
                     hostLookup, internalName, classBytes, dumper, ACCESS_VM_ANNOTATIONS);
             return (MethodHandles.Lookup) DEFINE_HIDDEN_CLASS_AS_LOOKUP.invokeWithArguments(
                     definer, true, null);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            lastDefineError = t;
             return null;
         }
     }
@@ -155,7 +230,8 @@ public final class Intrinsic {
                 return null;
             }
             return defineInJavaBase(in.readAllBytes());
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            lastDefineError = t;
             return null;
         }
     }
@@ -168,6 +244,7 @@ public final class Intrinsic {
         try {
             String oldName = classInternalName(classBytes);
             if (oldName == null) {
+                lastDefineError = new IllegalArgumentException("Could not parse class internal name");
                 return null;
             }
             int slash = oldName.lastIndexOf('/');
@@ -193,12 +270,57 @@ public final class Intrinsic {
                 return desc;
             });
             byte[] rewritten = remapper.remapClass(classFile, classModel);
-            return definePrivilegedHiddenClass(MethodHandles.class, rewritten);
-        } catch (Throwable ignored) {
+            rewritten = rewriteVmAnnotationMirrors(rewritten);
+            return definePrivilegedHiddenClassRaw(MethodHandles.class, rewritten);
+        } catch (Throwable t) {
+            lastDefineError = t;
             return null;
         }
     }
 
+
+    public static MethodHandle bindStatic(Class<?> templateClass, String methodName) {
+        return bindStatic(templateClass, methodName, null);
+    }
+
+    public static MethodHandle bindStatic(Class<?> templateClass, String methodName, MethodType type) {
+        return bindStatic(templateClass, methodName, type, new Object[0]);
+    }
+
+    public static MethodHandle bindStatic(Class<?> templateClass, String methodName, MethodType type, Object... leadingArgs) {
+        initialize();
+        if (templateClass == null) {
+            throw new IllegalArgumentException("templateClass is null");
+        }
+        if (methodName == null || methodName.isBlank()) {
+            throw new IllegalArgumentException("methodName is null/blank for " + templateClass.getName());
+        }
+        if (leadingArgs == null) {
+            throw new IllegalArgumentException("leadingArgs is null for " + templateClass.getName() + "#" + methodName);
+        }
+        MethodHandles.Lookup lookup = defineInJavaBaseCached(templateClass);
+        if (lookup == null) {
+            throw new IntrinsicDefineException("Failed to define template in java.base: " + templateClass.getName(), lastDefineError);
+        }
+        Class<?> hidden = lookup.lookupClass();
+        Method method = resolveStaticMethod(hidden, methodName, type);
+        try {
+            MethodHandle handle = lookup.unreflect(method);
+            if (leadingArgs.length > 0) {
+                if (leadingArgs.length > handle.type().parameterCount()) {
+                    throw new IllegalArgumentException("Too many leading args (" + leadingArgs.length + ") for "
+                            + hidden.getName() + "#" + methodName + " " + handle.type());
+                }
+                handle = MethodHandles.insertArguments(handle, 0, leadingArgs);
+            }
+            return handle;
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Throwable t) {
+            debugLog("Intrinsic.bindStatic " + hidden.getName() + "#" + methodName, t);
+            throw new IntrinsicDefineException("Failed to bind " + hidden.getName() + "#" + methodName, t);
+        }
+    }
 
     public static void unlock() {
         Class<?> caller = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).getCallerClass();
@@ -467,11 +589,236 @@ public final class Intrinsic {
                 return null;
             }
             byte[] bytes = in.readAllBytes();
+            bytes = rewriteVmAnnotationMirrors(bytes);
             Object defined = DEFINE_CLASS.invokeWithArguments(
                     className, bytes, 0, bytes.length, null, null);
             return defined instanceof Class<?> type ? type : null;
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    private static Method resolveStaticMethod(Class<?> owner, String name, MethodType type) {
+        List<Method> matches = new ArrayList<>();
+        for (Method method : owner.getDeclaredMethods()) {
+            if (method.getName().equals(name) && Modifier.isStatic(method.getModifiers())) {
+                matches.add(method);
+            }
+        }
+        if (matches.isEmpty()) {
+            throw new IllegalArgumentException("No static method '" + name + "' found on " + owner.getName());
+        }
+        if (type != null) {
+            for (Method method : matches) {
+                if (MethodType.methodType(method.getReturnType(), method.getParameterTypes()).equals(type)) {
+                    return method;
+                }
+            }
+            throw new IllegalArgumentException("No static method '" + name + "' with type " + type + " on "
+                    + owner.getName() + "; candidates: " + methodSignatures(matches));
+        }
+        if (matches.size() > 1) {
+            throw new IllegalArgumentException("Ambiguous static method '" + name + "' on " + owner.getName()
+                    + "; candidates: " + methodSignatures(matches) + " (pass MethodType)");
+        }
+        return matches.get(0);
+    }
+
+    private static String methodSignatures(List<Method> methods) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < methods.size(); i++) {
+            if (i > 0) sb.append(", ");
+            Method m = methods.get(i);
+            sb.append(m.getReturnType().getSimpleName()).append('(');
+            Class<?>[] params = m.getParameterTypes();
+            for (int j = 0; j < params.length; j++) {
+                if (j > 0) sb.append(',');
+                sb.append(params[j].getSimpleName());
+            }
+            sb.append(')');
+        }
+        return sb.toString();
+    }
+
+    private static byte[] rewriteVmAnnotationMirrors(byte[] classBytes) {
+        ClassFile classFile = ClassFile.of();
+        ClassModel model = classFile.parse(classBytes);
+        return classFile.transformClass(model, (cb, ce) -> {
+            switch (ce) {
+                case RuntimeVisibleAnnotationsAttribute attr -> {
+                    List<Annotation> visible = new ArrayList<>(rewriteAnnotations(attr.annotations()));
+                    model.findAttribute(java.lang.classfile.Attributes.runtimeInvisibleAnnotations()).ifPresent(invis ->
+                            visible.addAll(promotedMirrorAnnotations(invis.annotations())));
+                    cb.with(RuntimeVisibleAnnotationsAttribute.of(visible));
+                }
+                case RuntimeInvisibleAnnotationsAttribute attr -> {
+                    List<Annotation> invisible = remainingInvisibleAnnotations(attr.annotations());
+                    if (!invisible.isEmpty()) cb.with(RuntimeInvisibleAnnotationsAttribute.of(invisible));
+                    if (model.findAttribute(java.lang.classfile.Attributes.runtimeVisibleAnnotations()).isEmpty()) {
+                        List<Annotation> promoted = promotedMirrorAnnotations(attr.annotations());
+                        if (!promoted.isEmpty()) cb.with(RuntimeVisibleAnnotationsAttribute.of(promoted));
+                    }
+                }
+                case RuntimeVisibleTypeAnnotationsAttribute attr ->
+                        cb.with(RuntimeVisibleTypeAnnotationsAttribute.of(rewriteTypeAnnotations(attr.annotations())));
+                case RuntimeInvisibleTypeAnnotationsAttribute attr ->
+                        cb.with(RuntimeInvisibleTypeAnnotationsAttribute.of(rewriteTypeAnnotations(attr.annotations())));
+                case MethodModel method -> cb.transformMethod(method, (mb, me) -> {
+                    switch (me) {
+                        case RuntimeVisibleAnnotationsAttribute attr -> {
+                            List<Annotation> visible = new ArrayList<>(rewriteAnnotations(attr.annotations()));
+                            method.findAttribute(java.lang.classfile.Attributes.runtimeInvisibleAnnotations()).ifPresent(invis ->
+                                    visible.addAll(promotedMirrorAnnotations(invis.annotations())));
+                            mb.with(RuntimeVisibleAnnotationsAttribute.of(visible));
+                        }
+                        case RuntimeInvisibleAnnotationsAttribute attr -> {
+                            List<Annotation> invisible = remainingInvisibleAnnotations(attr.annotations());
+                            if (!invisible.isEmpty()) mb.with(RuntimeInvisibleAnnotationsAttribute.of(invisible));
+                            if (method.findAttribute(java.lang.classfile.Attributes.runtimeVisibleAnnotations()).isEmpty()) {
+                                List<Annotation> promoted = promotedMirrorAnnotations(attr.annotations());
+                                if (!promoted.isEmpty()) mb.with(RuntimeVisibleAnnotationsAttribute.of(promoted));
+                            }
+                        }
+                        case RuntimeVisibleParameterAnnotationsAttribute attr ->
+                                mb.with(RuntimeVisibleParameterAnnotationsAttribute.of(rewriteParameterAnnotations(attr.parameterAnnotations())));
+                        case RuntimeInvisibleParameterAnnotationsAttribute attr ->
+                                mb.with(RuntimeInvisibleParameterAnnotationsAttribute.of(rewriteParameterAnnotations(attr.parameterAnnotations())));
+                        case RuntimeVisibleTypeAnnotationsAttribute attr ->
+                                mb.with(RuntimeVisibleTypeAnnotationsAttribute.of(rewriteTypeAnnotations(attr.annotations())));
+                        case RuntimeInvisibleTypeAnnotationsAttribute attr ->
+                                mb.with(RuntimeInvisibleTypeAnnotationsAttribute.of(rewriteTypeAnnotations(attr.annotations())));
+                        default -> mb.with(me);
+                    }
+                });
+                case FieldModel field -> cb.transformField(field, (fb, fe) -> {
+                    switch (fe) {
+                        case RuntimeVisibleAnnotationsAttribute attr -> {
+                            List<Annotation> visible = new ArrayList<>(rewriteAnnotations(attr.annotations()));
+                            field.findAttribute(java.lang.classfile.Attributes.runtimeInvisibleAnnotations()).ifPresent(invis ->
+                                    visible.addAll(promotedMirrorAnnotations(invis.annotations())));
+                            fb.with(RuntimeVisibleAnnotationsAttribute.of(visible));
+                        }
+                        case RuntimeInvisibleAnnotationsAttribute attr -> {
+                            List<Annotation> invisible = remainingInvisibleAnnotations(attr.annotations());
+                            if (!invisible.isEmpty()) fb.with(RuntimeInvisibleAnnotationsAttribute.of(invisible));
+                            if (field.findAttribute(java.lang.classfile.Attributes.runtimeVisibleAnnotations()).isEmpty()) {
+                                List<Annotation> promoted = promotedMirrorAnnotations(attr.annotations());
+                                if (!promoted.isEmpty()) fb.with(RuntimeVisibleAnnotationsAttribute.of(promoted));
+                            }
+                        }
+                        case RuntimeVisibleTypeAnnotationsAttribute attr ->
+                                fb.with(RuntimeVisibleTypeAnnotationsAttribute.of(rewriteTypeAnnotations(attr.annotations())));
+                        case RuntimeInvisibleTypeAnnotationsAttribute attr ->
+                                fb.with(RuntimeInvisibleTypeAnnotationsAttribute.of(rewriteTypeAnnotations(attr.annotations())));
+                        default -> fb.with(fe);
+                    }
+                });
+                default -> cb.with(ce);
+            }
+        });
+    }
+
+    private static List<Annotation> promotedMirrorAnnotations(List<Annotation> original) {
+        List<Annotation> out = new ArrayList<>();
+        for (Annotation ann : original) {
+            ClassDesc mapped = mapMirrorDesc(ann.classSymbol());
+            if (mapped != ann.classSymbol()) {
+                out.add(rewriteAnnotation(ann));
+            }
+        }
+        return out;
+    }
+
+    private static List<Annotation> remainingInvisibleAnnotations(List<Annotation> original) {
+        List<Annotation> out = new ArrayList<>();
+        for (Annotation ann : original) {
+            if (mapMirrorDesc(ann.classSymbol()) == ann.classSymbol()) {
+                out.add(rewriteAnnotation(ann));
+            }
+        }
+        return out;
+    }
+
+    private static List<Annotation> rewriteAnnotations(List<Annotation> annotations) {
+        boolean changed = false;
+        List<Annotation> out = new ArrayList<>(annotations.size());
+        for (Annotation annotation : annotations) {
+            Annotation rewritten = rewriteAnnotation(annotation);
+            changed |= rewritten != annotation;
+            out.add(rewritten);
+        }
+        return changed ? out : annotations;
+    }
+
+    private static Annotation rewriteAnnotation(Annotation annotation) {
+        ClassDesc mapped = mapMirrorDesc(annotation.classSymbol());
+        boolean changed = mapped != annotation.classSymbol();
+        List<AnnotationElement> elements = new ArrayList<>(annotation.elements().size());
+        for (AnnotationElement element : annotation.elements()) {
+            AnnotationValue rewrittenValue = rewriteAnnotationValue(element.value());
+            changed |= rewrittenValue != element.value();
+            elements.add(rewrittenValue == element.value() ? element : AnnotationElement.of(element.name(), rewrittenValue));
+        }
+        if (!changed) {
+            return annotation;
+        }
+        return Annotation.of(mapped, elements);
+    }
+
+    private static AnnotationValue rewriteAnnotationValue(AnnotationValue value) {
+        return switch (value) {
+            case AnnotationValue.OfAnnotation ann -> {
+                Annotation rewritten = rewriteAnnotation(ann.annotation());
+                yield rewritten == ann.annotation() ? value : AnnotationValue.ofAnnotation(rewritten);
+            }
+            case AnnotationValue.OfArray arr -> {
+                boolean changed = false;
+                List<AnnotationValue> values = new ArrayList<>(arr.values().size());
+                for (AnnotationValue item : arr.values()) {
+                    AnnotationValue rewritten = rewriteAnnotationValue(item);
+                    changed |= rewritten != item;
+                    values.add(rewritten);
+                }
+                yield changed ? AnnotationValue.ofArray(values) : value;
+            }
+            default -> value;
+        };
+    }
+
+    private static List<java.lang.classfile.TypeAnnotation> rewriteTypeAnnotations(List<java.lang.classfile.TypeAnnotation> annotations) {
+        boolean changed = false;
+        List<java.lang.classfile.TypeAnnotation> out = new ArrayList<>(annotations.size());
+        for (java.lang.classfile.TypeAnnotation annotation : annotations) {
+            Annotation rewritten = rewriteAnnotation(annotation.annotation());
+            if (rewritten != annotation.annotation()) {
+                changed = true;
+                out.add(java.lang.classfile.TypeAnnotation.of(annotation.targetInfo(), annotation.targetPath(), rewritten));
+            } else {
+                out.add(annotation);
+            }
+        }
+        return changed ? out : annotations;
+    }
+
+    private static List<List<Annotation>> rewriteParameterAnnotations(List<List<Annotation>> parameterAnnotations) {
+        boolean changed = false;
+        List<List<Annotation>> out = new ArrayList<>(parameterAnnotations.size());
+        for (List<Annotation> annotations : parameterAnnotations) {
+            List<Annotation> rewritten = rewriteAnnotations(annotations);
+            changed |= rewritten != annotations;
+            out.add(rewritten);
+        }
+        return changed ? out : parameterAnnotations;
+    }
+
+    private static ClassDesc mapMirrorDesc(ClassDesc desc) {
+        String replacement = VM_ANNOTATION_MIRRORS.get(desc.descriptorString());
+        return replacement == null ? desc : ClassDesc.ofDescriptor(replacement);
+    }
+
+    private static void debugLog(String context, Throwable t) {
+        if (DEBUG) {
+            System.err.println("[Intrinsic] " + context + ": " + t);
         }
     }
 
@@ -481,7 +828,8 @@ public final class Intrinsic {
         }
         try {
             handle.invokeWithArguments(arguments);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            debugLog("Intrinsic.invoke", t);
         }
     }
 }
