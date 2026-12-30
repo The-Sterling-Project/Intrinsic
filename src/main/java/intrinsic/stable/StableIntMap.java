@@ -9,6 +9,11 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
 
+/**
+ * An immutable int keyed map backed by stable values.
+ *
+ * @param <V> the value type
+ */
 public final class StableIntMap<V> {
     private static final Object NULL = new Object();
     private static final MethodHandle GET;
@@ -55,6 +60,12 @@ public final class StableIntMap<V> {
         return h ^ (h >>> 16);
     }
 
+    /**
+     * Returns the value for the given key, or {@code null} when the key is absent.
+     *
+     * @param key the key to look up
+     * @return the mapped value, or {@code null} if absent
+     */
     @ForceInline
     @SuppressWarnings("unchecked")
     public V get(int key) {
@@ -69,6 +80,12 @@ public final class StableIntMap<V> {
         }
     }
 
+    /**
+     * Returns whether the map contains the given key.
+     *
+     * @param key the key to look up
+     * @return {@code true} if the key is present
+     */
     @ForceInline
     public boolean containsKey(int key) {
         int slot = mix(key) & mask;
@@ -79,24 +96,53 @@ public final class StableIntMap<V> {
         }
     }
 
+    /**
+     * Returns a method handle to {@link #get(int)} bound to this instance.
+     *
+     * @return a bound getter method handle
+     */
     public MethodHandle asMethodHandle() {
         return getterHandle();
     }
 
+    /**
+     * Returns a method handle to {@link #get(int)} bound to this instance.
+     *
+     * @return a bound getter method handle
+     */
     public MethodHandle getterHandle() {
         return GET.bindTo(this);
     }
 
+    /**
+     * Creates a builder for an immutable map.
+     *
+     * @param <V> the value type
+     * @return a new builder
+     */
     public static <V> Builder<V> builder() {
         return new Builder<>();
     }
 
+    /**
+     * Builds an immutable stable map.
+     *
+     * @param <V> the value type
+     */
     public static final class Builder<V> {
         private int[] keys = new int[8];
         private Object[] values = new Object[8];
         private final Set<Integer> seen = new HashSet<>();
         private int size;
 
+        /**
+         * Adds an entry to the builder.
+         *
+         * @param key the key to add
+         * @param value the value to associate with the key
+         * @return this builder
+         * @throws IllegalArgumentException if the key was already added
+         */
         public Builder<V> put(int key, V value) {
             if (!seen.add(key)) throw new IllegalArgumentException("Duplicate key: " + key);
             if (size == keys.length) {
@@ -111,6 +157,11 @@ public final class StableIntMap<V> {
             return this;
         }
 
+        /**
+         * Builds an immutable map from the accumulated entries.
+         *
+         * @return the immutable map
+         */
         public StableIntMap<V> freeze() {
             return new StableIntMap<>(Arrays.copyOf(keys, size), Arrays.copyOf(values, size));
         }

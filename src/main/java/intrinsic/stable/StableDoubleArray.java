@@ -9,6 +9,9 @@ import java.util.Objects;
 import java.util.function.DoubleSupplier;
 import jdk.internal.misc.Unsafe;
 
+/**
+ * A fixed size double array where each slot can be published once.
+ */
 public final class StableDoubleArray {
     private static final Unsafe U = Unsafe.getUnsafe();
     private static final MethodHandle GET;
@@ -28,6 +31,9 @@ public final class StableDoubleArray {
     @Stable
     private final byte[] set;
 
+    /**
+     * Creates a new instance.
+     */
     public StableDoubleArray(int length) {
         if (length < 0) throw new IllegalArgumentException("length < 0");
         this.hi = new int[length];
@@ -35,11 +41,17 @@ public final class StableDoubleArray {
         this.set = new byte[length];
     }
 
+    /**
+     * Returns the number of elements.
+     */
     @ForceInline
     public int length() {
         return set.length;
     }
 
+    /**
+     * Returns the stored value at {@code index}, or throws {@link IllegalStateException} when not yet set.
+     */
     @ForceInline
     public double get(int index) {
         Objects.checkIndex(index, set.length);
@@ -49,6 +61,9 @@ public final class StableDoubleArray {
         return Double.longBitsToDouble(bits);
     }
 
+    /**
+     * Returns whether the value has been published.
+     */
     @ForceInline
     public boolean isSet(int index) {
         Objects.checkIndex(index, set.length);
@@ -56,8 +71,12 @@ public final class StableDoubleArray {
         return U.getByteAcquire(set, offset) != 0;
     }
 
+    /**
+     * Publishes a value once. Later calls fail.
+     */
     @ForceInline
     public void setOnce(int index, double value) {
+        Objects.checkIndex(index, set.length);
         if (set[index] != 0) throw new IllegalStateException("StableDoubleArray element already set: " + index);
         setOnceSlow(index, value);
     }
@@ -71,6 +90,9 @@ public final class StableDoubleArray {
         U.putByteRelease(set, offset, (byte) 1);
     }
 
+    /**
+     * Returns the current value, or computes and publishes one if needed.
+     */
     @ForceInline
     public double orElseSet(int index, DoubleSupplier supplier) {
         if (supplier == null) throw new IllegalArgumentException("supplier is null");
@@ -90,6 +112,9 @@ public final class StableDoubleArray {
             return Double.longBitsToDouble(bits);
         }
         double v = supplier.getAsDouble();
+        if (set[index] != 0) {
+            throw new IllegalStateException("StableDoubleArray element already set during supplier computation: " + index);
+        }
         long bits = Double.doubleToRawLongBits(v);
         hi[index] = (int) (bits >>> 32);
         lo[index] = (int) bits;
@@ -97,10 +122,16 @@ public final class StableDoubleArray {
         return v;
     }
 
+    /**
+     * Returns a method handle to the getter.
+     */
     public MethodHandle asMethodHandle() {
         return getterHandle();
     }
 
+    /**
+     * Returns a method handle to the getter.
+     */
     public MethodHandle getterHandle() {
         return GET.bindTo(this);
     }

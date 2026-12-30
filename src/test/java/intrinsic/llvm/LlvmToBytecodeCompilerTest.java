@@ -2,7 +2,9 @@ package intrinsic.llvm;
 
 import intrinsic.Intrinsic;
 import intrinsic.internal.misc.Unsafe;
-import intrinsic.llvm.LlvmIr.*;
+import intrinsic.llvm.LlvmIr.IntConst;
+import intrinsic.llvm.LlvmIr.IrFunction;
+import intrinsic.llvm.LlvmIr.IrType;
 import java.lang.invoke.MethodHandle;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -10,7 +12,10 @@ import java.util.Map;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class LlvmToBytecodeCompilerTest {
     @BeforeAll
@@ -197,7 +202,6 @@ public class LlvmToBytecodeCompilerTest {
                     expectedSum += va;
                 }
 
-                // sum requires reassoc/fast on the accumulating fadd (strict IEEE-754 parity)
                 MethodHandle sumNoFastMath = LlvmToBytecodeCompiler.compileC(cFile, "sum_f32");
                 assertFalse(LlvmToBytecodeCompiler.lastHyperLaneReport().vectorized(),
                         "sum_f32 without fast-math flags must not auto-vectorize");
@@ -511,7 +515,7 @@ public class LlvmToBytecodeCompilerTest {
             Files.writeString(hA, "#define KVAL 7\n");
             Files.writeString(hB, "#define KVAL 42\n");
             String src = """
-                    #include \"config.h\"
+                    #include "config.h"
                     int get_val(void) { return KVAL; }
                     """;
             Files.writeString(cA, src);
@@ -669,8 +673,6 @@ public class LlvmToBytecodeCompilerTest {
 
     @Test
     void hyperLaneSkipsExitPhiThatOnlyListsLoopEdge() throws Throwable {
-        // skipSide branches to exit, but exit phi only lists the loop edge (no skip incoming).
-        // Vectorization must be skipped cleanly (no crash in emitPhiCopies).
         String ir = """
                 define float @sum_bad_exit_phi(ptr %a, i32 %n) {
                 entry:
@@ -712,8 +714,6 @@ public class LlvmToBytecodeCompilerTest {
 
     @Test
     void hyperLaneVectorizesNoaliasAndStandardPointerKernels() throws Throwable {
-        // HyperLane tracks noalias params in IR, but auto-vectorization is also allowed for standard C-style
-        // pointer kernels; callers must satisfy the documented non-overlap / exact-in-place buffer contract.
         String noNoalias = """
                 define void @add_plain(ptr %a, ptr %b, ptr %out, i32 %n) {
                 entry:
@@ -765,6 +765,38 @@ public class LlvmToBytecodeCompilerTest {
             for (int i = 0; i < n; i++) {
                 assertEquals((i + 1.0f) + (0.5f * i), Unsafe.getFloat(out + (long) i * Float.BYTES), 1e-5f);
             }
+
+            for (int i = 0; i < n; i++) {
+                Unsafe.putFloat(a + (long) i * Float.BYTES, i + 1.0f);
+                Unsafe.putFloat(b + (long) i * Float.BYTES, 0.5f * i);
+                Unsafe.putFloat(out + (long) i * Float.BYTES, 0.0f);
+            }
+            plainMh.invokeExact(a, b, a, n);
+            for (int i = 0; i < n; i++) {
+                assertEquals((i + 1.0f) + (0.5f * i), Unsafe.getFloat(a + (long) i * Float.BYTES), 1e-5f);
+            }
+
+            for (int i = 0; i < n; i++) {
+                Unsafe.putFloat(a + (long) i * Float.BYTES, i + 1.0f);
+                Unsafe.putFloat(b + (long) i * Float.BYTES, 0.5f * i);
+            }
+            int overlapN = n - 1;
+            float[] expected = new float[overlapN];
+            float[] seqA = new float[n];
+            float[] seqB = new float[n];
+            for (int i = 0; i < n; i++) {
+                seqA[i] = i + 1.0f;
+                seqB[i] = 0.5f * i;
+            }
+            for (int i = 0; i < overlapN; i++) {
+                expected[i] = seqA[i] + seqB[i];
+                seqA[i + 1] = expected[i];
+            }
+            plainMh.invokeExact(a, b, a + Float.BYTES, overlapN);
+            for (int i = 0; i < overlapN; i++) {
+                assertEquals(expected[i], Unsafe.getFloat(a + Float.BYTES + (long) i * Float.BYTES), 1e-5f,
+                        "overlap mismatch at " + i);
+            }
         } finally {
             Unsafe.freeMemory(a);
             Unsafe.freeMemory(b);
@@ -774,7 +806,6 @@ public class LlvmToBytecodeCompilerTest {
 
     @Test
     void hyperLaneHandlesWindowsStyleI64WidenedInductionLoop() throws Throwable {
-        // Windows/x64 clang can widen induction to i64 with a preheader zext of the trip count.
         String ir = """
                 define void @add_i64_ind(ptr noalias %a, ptr noalias %b, ptr noalias %out, i32 %n) {
                 entry:
@@ -880,7 +911,6 @@ public class LlvmToBytecodeCompilerTest {
 
     @Test
     void hyperLaneHandlesCanonicalizedI8GepWithShl() throws Throwable {
-        // LLVM 22/23 can canonicalize float GEPs to i8 byte GEP + shl/mul index scaling.
         String ir = """
                 define void @add_i8_gep(ptr noalias %a, ptr noalias %b, ptr noalias %out, i32 %n) {
                 entry:
@@ -926,6 +956,727 @@ public class LlvmToBytecodeCompilerTest {
             Unsafe.freeMemory(a);
             Unsafe.freeMemory(b);
             Unsafe.freeMemory(out);
+        }
+    }
+
+    @Test
+    void supportsFreezeVariableAndConstants() throws Throwable {
+        String ir = """
+                define i32 @freeze_var(i32 %x) {
+                entry:
+                  %f = freeze i32 %x
+                  %r = add i32 %f, 7
+                  ret i32 %r
+                }
+
+                define i32 @freeze_const() {
+                entry:
+                  %f = freeze i32 42
+                  ret i32 %f
+                }
+
+                define i32 @freeze_poison() {
+                entry:
+                  %f = freeze i32 poison
+                  ret i32 %f
+                }
+                """;
+        MethodHandle varFn = LlvmToBytecodeCompiler.compileIr(ir, "freeze_var");
+        MethodHandle constFn = LlvmToBytecodeCompiler.compileIr(ir, "freeze_const");
+        MethodHandle poisonFn = LlvmToBytecodeCompiler.compileIr(ir, "freeze_poison");
+
+        assertEquals(17, (int) varFn.invokeExact(10));
+        assertEquals(-3, (int) varFn.invokeExact(-10));
+        assertEquals(42, (int) constFn.invokeExact());
+        assertEquals(0, (int) poisonFn.invokeExact());
+    }
+
+    @Test
+    void supportsSwitchI32WithPhiMergesAndSpecialization() throws Throwable {
+        String ir = """
+                define i32 @switch_i32(i32 %x) {
+                entry:
+                  switch i32 %x, label %def [
+                    i32 10, label %c10
+                    i32 -5, label %cm5
+                    i32 2, label %c2
+                    i32 3, label %merge
+                  ]
+                c10:
+                  br label %merge
+                cm5:
+                  br label %merge
+                c2:
+                  br label %merge
+                def:
+                  br label %merge
+                merge:
+                  %res = phi i32 [ 100, %c10 ], [ -50, %cm5 ], [ 20, %c2 ], [ 30, %entry ], [ -1, %def ]
+                  ret i32 %res
+                }
+                """;
+        MethodHandle fn = LlvmToBytecodeCompiler.compileIr(ir, "switch_i32");
+        assertEquals(100, (int) fn.invokeExact(10));
+        assertEquals(-50, (int) fn.invokeExact(-5));
+        assertEquals(20, (int) fn.invokeExact(2));
+        assertEquals(30, (int) fn.invokeExact(3));
+        assertEquals(-1, (int) fn.invokeExact(99));
+
+        IrFunction opt = LlvmIrOptimizer.specializeAndOptimize(
+                LlvmIrParser.parse(ir).functions().get(0),
+                Map.of("%x", new IntConst(10L, IrType.I32)));
+        assertEquals(1, opt.blocks().size());
+
+        MethodHandle specialized = LlvmToBytecodeCompiler.compileIrSpecialized(
+                ir, "switch_i32", Map.of("%x", new IntConst(10L, IrType.I32)));
+        assertEquals(100, (int) specialized.invokeExact());
+    }
+
+    @Test
+    void supportsSwitchI64AndNarrowI8() throws Throwable {
+        String ir = """
+                define i64 @switch_i64(i64 %x) {
+                entry:
+                  switch i64 %x, label %def [
+                    i64 5000000000, label %big
+                    i64 -5000000000, label %neg
+                    i64 0, label %merge
+                  ]
+                big:
+                  br label %merge
+                neg:
+                  br label %merge
+                def:
+                  br label %merge
+                merge:
+                  %r = phi i64 [ 11, %big ], [ 22, %neg ], [ 33, %entry ], [ 99, %def ]
+                  ret i64 %r
+                }
+
+                define i32 @switch_i8(i8 %x) {
+                entry:
+                  switch i8 %x, label %def [
+                    i8 -1, label %neg1
+                    i8 127, label %maxb
+                  ]
+                neg1:
+                  ret i32 1
+                maxb:
+                  ret i32 2
+                def:
+                  ret i32 0
+                }
+                """;
+        MethodHandle sw64 = LlvmToBytecodeCompiler.compileIr(ir, "switch_i64");
+        assertEquals(11L, (long) sw64.invokeExact(5_000_000_000L));
+        assertEquals(22L, (long) sw64.invokeExact(-5_000_000_000L));
+        assertEquals(33L, (long) sw64.invokeExact(0L));
+        assertEquals(99L, (long) sw64.invokeExact(42L));
+
+        MethodHandle sw8 = LlvmToBytecodeCompiler.compileIr(ir, "switch_i8");
+        assertEquals(1, (int) sw8.invokeExact(0xFF));
+        assertEquals(1, (int) sw8.invokeExact(-1));
+        assertEquals(2, (int) sw8.invokeExact(127));
+        assertEquals(0, (int) sw8.invokeExact(5));
+    }
+
+    @Test
+    void supportsAssumeOperandBundlesAndHintIntrinsics() throws Throwable {
+        String ir = """
+                define i32 @assume_bundle(ptr %p, i32 %n) {
+                entry:
+                  %ok = icmp sgt i32 %n, 0
+                  call void @llvm.assume(i1 %ok) [ "align"(ptr %p, i64 16), "nonnull"(ptr %p) ]
+                  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+                  call void @llvm.lifetime.start.p0(i64 4, ptr %p)
+                  %r = add i32 %n, 1
+                  call void @llvm.lifetime.end.p0(i64 4, ptr %p)
+                  ret i32 %r
+                }
+                """;
+        MethodHandle fn = LlvmToBytecodeCompiler.compileIr(ir, "assume_bundle");
+        assertEquals(42, (int) fn.invokeExact(0L, 41));
+    }
+
+    @Test
+    void supportsSignedAndUnsignedMinMaxAndAbsIntrinsics() throws Throwable {
+        String ir = """
+                define i8 @smax8(i8 %a, i8 %b) {
+                entry:
+                  %r = call i8 @llvm.smax.i8(i8 %a, i8 %b)
+                  ret i8 %r
+                }
+
+                define i16 @smin16(i16 %a, i16 %b) {
+                entry:
+                  %r = call i16 @llvm.smin.i16(i16 %a, i16 %b)
+                  ret i16 %r
+                }
+
+                define i32 @smax32(i32 %a, i32 %b) {
+                entry:
+                  %r = call i32 @llvm.smax.i32(i32 %a, i32 %b)
+                  ret i32 %r
+                }
+
+                define i32 @smin32(i32 %a, i32 %b) {
+                entry:
+                  %r = call i32 @llvm.smin.i32(i32 %a, i32 %b)
+                  ret i32 %r
+                }
+
+                define i64 @smax64(i64 %a, i64 %b) {
+                entry:
+                  %r = call i64 @llvm.smax.i64(i64 %a, i64 %b)
+                  ret i64 %r
+                }
+
+                define i64 @smin64(i64 %a, i64 %b) {
+                entry:
+                  %r = call i64 @llvm.smin.i64(i64 %a, i64 %b)
+                  ret i64 %r
+                }
+
+                define i8 @umax8(i8 %a, i8 %b) {
+                entry:
+                  %r = call i8 @llvm.umax.i8(i8 %a, i8 %b)
+                  ret i8 %r
+                }
+
+                define i8 @umin8(i8 %a, i8 %b) {
+                entry:
+                  %r = call i8 @llvm.umin.i8(i8 %a, i8 %b)
+                  ret i8 %r
+                }
+
+                define i16 @umax16(i16 %a, i16 %b) {
+                entry:
+                  %r = call i16 @llvm.umax.i16(i16 %a, i16 %b)
+                  ret i16 %r
+                }
+
+                define i16 @umin16(i16 %a, i16 %b) {
+                entry:
+                  %r = call i16 @llvm.umin.i16(i16 %a, i16 %b)
+                  ret i16 %r
+                }
+
+                define i32 @umax32(i32 %a, i32 %b) {
+                entry:
+                  %r = call i32 @llvm.umax.i32(i32 %a, i32 %b)
+                  ret i32 %r
+                }
+
+                define i32 @umin32(i32 %a, i32 %b) {
+                entry:
+                  %r = call i32 @llvm.umin.i32(i32 %a, i32 %b)
+                  ret i32 %r
+                }
+
+                define i64 @umax64(i64 %a, i64 %b) {
+                entry:
+                  %r = call i64 @llvm.umax.i64(i64 %a, i64 %b)
+                  ret i64 %r
+                }
+
+                define i64 @umin64(i64 %a, i64 %b) {
+                entry:
+                  %r = call i64 @llvm.umin.i64(i64 %a, i64 %b)
+                  ret i64 %r
+                }
+
+                define i8 @abs8(i8 %a) {
+                entry:
+                  %r = call i8 @llvm.abs.i8(i8 %a, i1 false)
+                  ret i8 %r
+                }
+
+                define i16 @abs16(i16 %a) {
+                entry:
+                  %r = call i16 @llvm.abs.i16(i16 %a, i1 true)
+                  ret i16 %r
+                }
+
+                define i32 @abs32(i32 %a) {
+                entry:
+                  %r = call i32 @llvm.abs.i32(i32 %a, i1 false)
+                  ret i32 %r
+                }
+
+                define i64 @abs64(i64 %a) {
+                entry:
+                  %r = call i64 @llvm.abs.i64(i64 %a, i1 false)
+                  ret i64 %r
+                }
+                """;
+        assertEquals(5, (int) LlvmToBytecodeCompiler.compileIr(ir, "smax8").invokeExact(-10, 5));
+        assertEquals(-100, (int) LlvmToBytecodeCompiler.compileIr(ir, "smin16").invokeExact(-100, 50));
+        assertEquals(3, (int) LlvmToBytecodeCompiler.compileIr(ir, "smax32").invokeExact(-5, 3));
+        assertEquals(-5, (int) LlvmToBytecodeCompiler.compileIr(ir, "smin32").invokeExact(-5, 3));
+        assertEquals(200L, (long) LlvmToBytecodeCompiler.compileIr(ir, "smax64").invokeExact(-100L, 200L));
+        assertEquals(-100L, (long) LlvmToBytecodeCompiler.compileIr(ir, "smin64").invokeExact(-100L, 200L));
+
+        assertEquals(-1, (int) LlvmToBytecodeCompiler.compileIr(ir, "umax8").invokeExact(-1, 10));
+        assertEquals(10, (int) LlvmToBytecodeCompiler.compileIr(ir, "umin8").invokeExact(-1, 10));
+        assertEquals(-1, (int) LlvmToBytecodeCompiler.compileIr(ir, "umax16").invokeExact(-1, 100));
+        assertEquals(100, (int) LlvmToBytecodeCompiler.compileIr(ir, "umin16").invokeExact(-1, 100));
+        assertEquals(-1, (int) LlvmToBytecodeCompiler.compileIr(ir, "umax32").invokeExact(-1, 5));
+        assertEquals(5, (int) LlvmToBytecodeCompiler.compileIr(ir, "umin32").invokeExact(-1, 5));
+        assertEquals(-1L, (long) LlvmToBytecodeCompiler.compileIr(ir, "umax64").invokeExact(-1L, 5L));
+        assertEquals(5L, (long) LlvmToBytecodeCompiler.compileIr(ir, "umin64").invokeExact(-1L, 5L));
+
+        assertEquals(42, (int) LlvmToBytecodeCompiler.compileIr(ir, "abs8").invokeExact(-42));
+        assertEquals(1234, (int) LlvmToBytecodeCompiler.compileIr(ir, "abs16").invokeExact(-1234));
+        assertEquals(99999, (int) LlvmToBytecodeCompiler.compileIr(ir, "abs32").invokeExact(-99999));
+        assertEquals(9_000_000_000L, (long) LlvmToBytecodeCompiler.compileIr(ir, "abs64").invokeExact(-9_000_000_000L));
+    }
+
+    @Test
+    void supportsFunnelShiftAndBitreverseIntrinsics() throws Throwable {
+        String ir = """
+                define i8 @fshl8(i8 %a, i8 %b, i8 %s) {
+                entry:
+                  %r = call i8 @llvm.fshl.i8(i8 %a, i8 %b, i8 %s)
+                  ret i8 %r
+                }
+
+                define i8 @fshr8(i8 %a, i8 %b, i8 %s) {
+                entry:
+                  %r = call i8 @llvm.fshr.i8(i8 %a, i8 %b, i8 %s)
+                  ret i8 %r
+                }
+
+                define i16 @fshl16(i16 %a, i16 %b, i16 %s) {
+                entry:
+                  %r = call i16 @llvm.fshl.i16(i16 %a, i16 %b, i16 %s)
+                  ret i16 %r
+                }
+
+                define i32 @rotl32(i32 %a, i32 %s) {
+                entry:
+                  %r = call i32 @llvm.fshl.i32(i32 %a, i32 %a, i32 %s)
+                  ret i32 %r
+                }
+
+                define i32 @fshl32(i32 %a, i32 %b, i32 %s) {
+                entry:
+                  %r = call i32 @llvm.fshl.i32(i32 %a, i32 %b, i32 %s)
+                  ret i32 %r
+                }
+
+                define i32 @fshr32(i32 %a, i32 %b, i32 %s) {
+                entry:
+                  %r = call i32 @llvm.fshr.i32(i32 %a, i32 %b, i32 %s)
+                  ret i32 %r
+                }
+
+                define i64 @rotr64(i64 %a, i64 %s) {
+                entry:
+                  %r = call i64 @llvm.fshr.i64(i64 %a, i64 %a, i64 %s)
+                  ret i64 %r
+                }
+
+                define i64 @fshl64(i64 %a, i64 %b, i64 %s) {
+                entry:
+                  %r = call i64 @llvm.fshl.i64(i64 %a, i64 %b, i64 %s)
+                  ret i64 %r
+                }
+
+                define i64 @fshr64(i64 %a, i64 %b, i64 %s) {
+                entry:
+                  %r = call i64 @llvm.fshr.i64(i64 %a, i64 %b, i64 %s)
+                  ret i64 %r
+                }
+
+                define i8 @bitrev8(i8 %x) {
+                entry:
+                  %r = call i8 @llvm.bitreverse.i8(i8 %x)
+                  ret i8 %r
+                }
+
+                define i16 @bitrev16(i16 %x) {
+                entry:
+                  %r = call i16 @llvm.bitreverse.i16(i16 %x)
+                  ret i16 %r
+                }
+
+                define i32 @bitrev32(i32 %x) {
+                entry:
+                  %r = call i32 @llvm.bitreverse.i32(i32 %x)
+                  ret i32 %r
+                }
+
+                define i64 @bitrev64(i64 %x) {
+                entry:
+                  %r = call i64 @llvm.bitreverse.i64(i64 %x)
+                  ret i64 %r
+                }
+                """;
+        MethodHandle fshl8 = LlvmToBytecodeCompiler.compileIr(ir, "fshl8");
+        assertEquals(0x23, (int) fshl8.invokeExact(0x12, 0x34, 4));
+        assertEquals(0x12, (int) fshl8.invokeExact(0x12, 0x34, 0));
+
+        MethodHandle fshr8 = LlvmToBytecodeCompiler.compileIr(ir, "fshr8");
+        assertEquals(0x23, (int) fshr8.invokeExact(0x12, 0x34, 4));
+        assertEquals(0x34, (int) fshr8.invokeExact(0x12, 0x34, 0));
+
+        MethodHandle fshl16 = LlvmToBytecodeCompiler.compileIr(ir, "fshl16");
+        assertEquals((short) 0x2345, (int) fshl16.invokeExact(0x1234, 0x5678, 4));
+
+        MethodHandle rotl32 = LlvmToBytecodeCompiler.compileIr(ir, "rotl32");
+        assertEquals(Integer.rotateLeft(0x12345678, 8), (int) rotl32.invokeExact(0x12345678, 8));
+
+        MethodHandle fshl32 = LlvmToBytecodeCompiler.compileIr(ir, "fshl32");
+        assertEquals(0x3456789A, (int) fshl32.invokeExact(0x12345678, 0x9ABCDEF0, 8));
+        assertEquals(0x12345678, (int) fshl32.invokeExact(0x12345678, 0x9ABCDEF0, 0));
+
+        MethodHandle fshr32 = LlvmToBytecodeCompiler.compileIr(ir, "fshr32");
+        assertEquals(0x789ABCDE, (int) fshr32.invokeExact(0x12345678, 0x9ABCDEF0, 8));
+        assertEquals(0x9ABCDEF0, (int) fshr32.invokeExact(0x12345678, 0x9ABCDEF0, 0));
+
+        MethodHandle rotr64 = LlvmToBytecodeCompiler.compileIr(ir, "rotr64");
+        assertEquals(Long.rotateRight(0x0123456789ABCDEFL, 12), (long) rotr64.invokeExact(0x0123456789ABCDEFL, 12L));
+
+        MethodHandle fshl64 = LlvmToBytecodeCompiler.compileIr(ir, "fshl64");
+        assertEquals(0x23456789ABCDEF01L, (long) fshl64.invokeExact(0x0123456789ABCDEFL, 0x0100000000000000L, 8L));
+        assertEquals(0x0123456789ABCDEFL, (long) fshl64.invokeExact(0x0123456789ABCDEFL, 0xFEDCBA9876543210L, 0L));
+
+        MethodHandle fshr64 = LlvmToBytecodeCompiler.compileIr(ir, "fshr64");
+        assertEquals(0xEFFEDCBA98765432L, (long) fshr64.invokeExact(0x0123456789ABCDEFL, 0xFEDCBA9876543210L, 8L));
+        assertEquals(0xFEDCBA9876543210L, (long) fshr64.invokeExact(0x0123456789ABCDEFL, 0xFEDCBA9876543210L, 0L));
+
+        assertEquals((byte) 0x80, (int) LlvmToBytecodeCompiler.compileIr(ir, "bitrev8").invokeExact(0x01));
+        assertEquals((short) 0x8000, (int) LlvmToBytecodeCompiler.compileIr(ir, "bitrev16").invokeExact(0x0001));
+        assertEquals(Integer.reverse(0x12345678), (int) LlvmToBytecodeCompiler.compileIr(ir, "bitrev32").invokeExact(0x12345678));
+        assertEquals(Long.reverse(0x0123456789ABCDEFL), (long) LlvmToBytecodeCompiler.compileIr(ir, "bitrev64").invokeExact(0x0123456789ABCDEFL));
+    }
+
+    @Test
+    void supportsFloatMathIntrinsics() throws Throwable {
+        String ir = """
+                define float @floor32(float %x) {
+                entry:
+                  %r = call float @llvm.floor.f32(float %x)
+                  ret float %r
+                }
+
+                define double @ceil64(double %x) {
+                entry:
+                  %r = call double @llvm.ceil.f64(double %x)
+                  ret double %r
+                }
+
+                define float @trunc32(float %x) {
+                entry:
+                  %r = call float @llvm.trunc.f32(float %x)
+                  ret float %r
+                }
+
+                define double @round64(double %x) {
+                entry:
+                  %r = call double @llvm.round.f64(double %x)
+                  ret double %r
+                }
+
+                define double @rint64(double %x) {
+                entry:
+                  %r = call double @llvm.rint.f64(double %x)
+                  ret double %r
+                }
+
+                define float @nearbyint32(float %x) {
+                entry:
+                  %r = call float @llvm.nearbyint.f32(float %x)
+                  ret float %r
+                }
+
+                define float @copysign32(float %a, float %b) {
+                entry:
+                  %r = call float @llvm.copysign.f32(float %a, float %b)
+                  ret float %r
+                }
+
+                define double @sin64(double %x) {
+                entry:
+                  %r = call double @llvm.sin.f64(double %x)
+                  ret double %r
+                }
+
+                define float @cos32(float %x) {
+                entry:
+                  %r = call float @llvm.cos.f32(float %x)
+                  ret float %r
+                }
+
+                define double @exp64(double %x) {
+                entry:
+                  %r = call double @llvm.exp.f64(double %x)
+                  ret double %r
+                }
+
+                define double @exp2_64(double %x) {
+                entry:
+                  %r = call double @llvm.exp2.f64(double %x)
+                  ret double %r
+                }
+
+                define double @log64(double %x) {
+                entry:
+                  %r = call double @llvm.log.f64(double %x)
+                  ret double %r
+                }
+
+                define double @log2_64(double %x) {
+                entry:
+                  %r = call double @llvm.log2.f64(double %x)
+                  ret double %r
+                }
+
+                define float @pow32(float %a, float %b) {
+                entry:
+                  %r = call float @llvm.pow.f32(float %a, float %b)
+                  ret float %r
+                }
+
+                define double @pow64(double %a, double %b) {
+                entry:
+                  %r = call double @llvm.pow.f64(double %a, double %b)
+                  ret double %r
+                }
+
+                define float @minimum32(float %a, float %b) {
+                entry:
+                  %r = call float @llvm.minimum.f32(float %a, float %b)
+                  ret float %r
+                }
+                """;
+        assertEquals(2.0f, (float) LlvmToBytecodeCompiler.compileIr(ir, "floor32").invokeExact(2.9f));
+        assertEquals(-3.0f, (float) LlvmToBytecodeCompiler.compileIr(ir, "floor32").invokeExact(-2.1f));
+
+        assertEquals(3.0, (double) LlvmToBytecodeCompiler.compileIr(ir, "ceil64").invokeExact(2.1));
+        assertEquals(-2.0, (double) LlvmToBytecodeCompiler.compileIr(ir, "ceil64").invokeExact(-2.9));
+
+        MethodHandle trunc32 = LlvmToBytecodeCompiler.compileIr(ir, "trunc32");
+        assertEquals(2.0f, (float) trunc32.invokeExact(2.9f));
+        assertEquals(-2.0f, (float) trunc32.invokeExact(-2.9f));
+
+        MethodHandle round64 = LlvmToBytecodeCompiler.compileIr(ir, "round64");
+        assertEquals(3.0, (double) round64.invokeExact(2.5));
+        assertEquals(-3.0, (double) round64.invokeExact(-2.5));
+
+        assertEquals(2.0, (double) LlvmToBytecodeCompiler.compileIr(ir, "rint64").invokeExact(2.5));
+        assertEquals(4.0f, (float) LlvmToBytecodeCompiler.compileIr(ir, "nearbyint32").invokeExact(3.5f));
+
+        MethodHandle copysign32 = LlvmToBytecodeCompiler.compileIr(ir, "copysign32");
+        assertEquals(-3.5f, (float) copysign32.invokeExact(3.5f, -1.0f));
+        assertEquals(3.5f, (float) copysign32.invokeExact(-3.5f, 1.0f));
+
+        assertEquals(Math.sin(1.2), (double) LlvmToBytecodeCompiler.compileIr(ir, "sin64").invokeExact(1.2), 1e-12);
+        assertEquals((float) Math.cos(0.75), (float) LlvmToBytecodeCompiler.compileIr(ir, "cos32").invokeExact(0.75f), 1e-6f);
+        assertEquals(Math.exp(1.5), (double) LlvmToBytecodeCompiler.compileIr(ir, "exp64").invokeExact(1.5), 1e-12);
+        assertEquals(8.0, (double) LlvmToBytecodeCompiler.compileIr(ir, "exp2_64").invokeExact(3.0), 1e-12);
+        assertEquals(Math.log(5.0), (double) LlvmToBytecodeCompiler.compileIr(ir, "log64").invokeExact(5.0), 1e-12);
+        assertEquals(3.0, (double) LlvmToBytecodeCompiler.compileIr(ir, "log2_64").invokeExact(8.0), 1e-12);
+        assertEquals(8.0f, (float) LlvmToBytecodeCompiler.compileIr(ir, "pow32").invokeExact(2.0f, 3.0f), 1e-6f);
+        assertEquals(Math.pow(2.5, 3.5), (double) LlvmToBytecodeCompiler.compileIr(ir, "pow64").invokeExact(2.5, 3.5), 1e-12);
+
+        MethodHandle min32 = LlvmToBytecodeCompiler.compileIr(ir, "minimum32");
+        assertTrue(Float.isNaN((float) min32.invokeExact(Float.NaN, 5.0f)));
+        assertEquals(2.0f, (float) min32.invokeExact(2.0f, 5.0f));
+    }
+
+    @Test
+    void minimumMaximumVectorizeAndPreserveIeee754Semantics() throws Throwable {
+        String minIr = """
+                define void @min_loop(ptr %a, ptr %b, ptr %out, i32 %n) {
+                entry:
+                  %has = icmp sgt i32 %n, 0
+                  br i1 %has, label %loop, label %done
+                loop:
+                  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+                  %pa = getelementptr inbounds float, ptr %a, i64 %i
+                  %pb = getelementptr inbounds float, ptr %b, i64 %i
+                  %po = getelementptr inbounds float, ptr %out, i64 %i
+                  %va = load float, ptr %pa, align 4
+                  %vb = load float, ptr %pb, align 4
+                  %r = call float @llvm.minimum.f32(float %va, float %vb)
+                  store float %r, ptr %po, align 4
+                  %i.next = add i64 %i, 1
+                  %ext = zext i32 %n to i64
+                  %cont = icmp slt i64 %i.next, %ext
+                  br i1 %cont, label %loop, label %done
+                done:
+                  ret void
+                }
+                declare float @llvm.minimum.f32(float, float)
+                """;
+        String maxIr = minIr
+                .replace("@min_loop", "@max_loop")
+                .replace("@llvm.minimum.f32", "@llvm.maximum.f32");
+
+        MethodHandle min = LlvmToBytecodeCompiler.compileIr(minIr, "min_loop");
+        assertTrue(LlvmToBytecodeCompiler.lastHyperLaneReport().vectorized());
+        assertEquals("minLoop", LlvmToBytecodeCompiler.lastHyperLaneReport().pattern());
+
+        MethodHandle max = LlvmToBytecodeCompiler.compileIr(maxIr, "max_loop");
+        assertTrue(LlvmToBytecodeCompiler.lastHyperLaneReport().vectorized());
+        assertEquals("maxLoop", LlvmToBytecodeCompiler.lastHyperLaneReport().pattern());
+
+        int n = 11; // 0..7 SIMD body, 8..10 scalar tail
+        long bytes = (long) n * Float.BYTES;
+        long a = Unsafe.allocateMemory(bytes);
+        long b = Unsafe.allocateMemory(bytes);
+        long out = Unsafe.allocateMemory(bytes);
+        try {
+            float[] av = new float[n];
+            float[] bv = new float[n];
+            // Vectorized lanes (0..7)
+            av[0] = Float.NaN;     bv[0] = 3.0f;       // NaN propagation
+            av[1] = 4.0f;           bv[1] = Float.NaN;  // NaN propagation (other side)
+            av[2] = -0.0f;          bv[2] = 0.0f;       // signed zero
+            av[3] = 0.0f;           bv[3] = -0.0f;      // signed zero (other side)
+            av[4] = 5.0f;           bv[4] = 2.0f;
+            av[5] = -3.0f;          bv[5] = -1.0f;
+            av[6] = 1.25f;          bv[6] = 1.25f;
+            av[7] = Float.POSITIVE_INFINITY; bv[7] = 9.0f;
+            // Scalar tail (8..10)
+            av[8] = Float.NaN;      bv[8] = -7.0f;      // NaN propagation in tail
+            av[9] = -0.0f;          bv[9] = 0.0f;       // signed zero in tail
+            av[10] = 6.0f;          bv[10] = -2.0f;
+
+            for (int i = 0; i < n; i++) {
+                Unsafe.putFloat(a + (long) i * Float.BYTES, av[i]);
+                Unsafe.putFloat(b + (long) i * Float.BYTES, bv[i]);
+            }
+
+            min.invokeExact(a, b, out, n);
+            for (int i = 0; i < n; i++) {
+                float res = Unsafe.getFloat(out + (long) i * Float.BYTES);
+                if (Float.isNaN(av[i]) || Float.isNaN(bv[i])) {
+                    assertTrue(Float.isNaN(res), "minimum NaN propagation at index " + i);
+                } else if (av[i] == 0.0f && bv[i] == 0.0f) {
+                    assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(res),
+                            "minimum -0.0f vs +0.0f at index " + i);
+                } else {
+                    assertEquals(Math.min(av[i], bv[i]), res, 0.0f, "minimum normal at index " + i);
+                }
+            }
+
+            max.invokeExact(a, b, out, n);
+            for (int i = 0; i < n; i++) {
+                float res = Unsafe.getFloat(out + (long) i * Float.BYTES);
+                if (Float.isNaN(av[i]) || Float.isNaN(bv[i])) {
+                    assertTrue(Float.isNaN(res), "maximum NaN propagation at index " + i);
+                } else if (av[i] == 0.0f && bv[i] == 0.0f) {
+                    assertEquals(Float.floatToRawIntBits(0.0f), Float.floatToRawIntBits(res),
+                            "maximum -0.0f vs +0.0f at index " + i);
+                } else {
+                    assertEquals(Math.max(av[i], bv[i]), res, 0.0f, "maximum normal at index " + i);
+                }
+            }
+        } finally {
+            Unsafe.freeMemory(a);
+            Unsafe.freeMemory(b);
+            Unsafe.freeMemory(out);
+        }
+
+        // llvm.fminimumnum/fmaximumnum: no nnan => not vectorized, scalar NaN fallback
+        String minNumNoNnan = """
+                define void @minnum_loop(ptr %a, ptr %b, ptr %out, i32 %n) {
+                entry:
+                  %has = icmp sgt i32 %n, 0
+                  br i1 %has, label %loop, label %done
+                loop:
+                  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+                  %pa = getelementptr inbounds float, ptr %a, i64 %i
+                  %pb = getelementptr inbounds float, ptr %b, i64 %i
+                  %po = getelementptr inbounds float, ptr %out, i64 %i
+                  %va = load float, ptr %pa, align 4
+                  %vb = load float, ptr %pb, align 4
+                  %r = call float @llvm.fminimumnum.f32(float %va, float %vb)
+                  store float %r, ptr %po, align 4
+                  %i.next = add i64 %i, 1
+                  %ext = zext i32 %n to i64
+                  %cont = icmp slt i64 %i.next, %ext
+                  br i1 %cont, label %loop, label %done
+                done:
+                  ret void
+                }
+                declare float @llvm.fminimumnum.f32(float, float)
+                """;
+        String maxNumNoNnan = minNumNoNnan
+                .replace("@minnum_loop", "@maxnum_loop")
+                .replace("@llvm.fminimumnum.f32", "@llvm.fmaximumnum.f32");
+
+        MethodHandle minNumScalar = LlvmToBytecodeCompiler.compileIr(minNumNoNnan, "minnum_loop");
+        assertFalse(LlvmToBytecodeCompiler.lastHyperLaneReport().vectorized());
+        MethodHandle maxNumScalar = LlvmToBytecodeCompiler.compileIr(maxNumNoNnan, "maxnum_loop");
+        assertFalse(LlvmToBytecodeCompiler.lastHyperLaneReport().vectorized());
+
+        long a2 = Unsafe.allocateMemory(bytes);
+        long b2 = Unsafe.allocateMemory(bytes);
+        long out2 = Unsafe.allocateMemory(bytes);
+        try {
+            for (int i = 0; i < n; i++) {
+                Unsafe.putFloat(a2 + (long) i * Float.BYTES, (i % 2 == 0) ? Float.NaN : (float) i);
+                Unsafe.putFloat(b2 + (long) i * Float.BYTES, (i % 2 == 0) ? (float) (i + 10) : Float.NaN);
+                Unsafe.putFloat(out2 + (long) i * Float.BYTES, 0.0f);
+            }
+
+            minNumScalar.invokeExact(a2, b2, out2, n);
+            for (int i = 0; i < n; i++) {
+                float res = Unsafe.getFloat(out2 + (long) i * Float.BYTES);
+                float expected = (i % 2 == 0) ? (float) (i + 10) : (float) i;
+                assertEquals(expected, res, 0.0f, "fminimumnum scalar NaN fallback at index " + i);
+            }
+
+            maxNumScalar.invokeExact(a2, b2, out2, n);
+            for (int i = 0; i < n; i++) {
+                float res = Unsafe.getFloat(out2 + (long) i * Float.BYTES);
+                float expected = (i % 2 == 0) ? (float) (i + 10) : (float) i;
+                assertEquals(expected, res, 0.0f, "fmaximumnum scalar NaN fallback at index " + i);
+            }
+
+            // nnan => vectorized, exact results on finite inputs across 0..10
+            String minNumNnan = minNumNoNnan
+                    .replace("@minnum_loop", "@minnum_nnan_loop")
+                    .replace("call float @llvm.fminimumnum.f32", "call nnan float @llvm.fminimumnum.f32");
+            String maxNumNnan = maxNumNoNnan
+                    .replace("@maxnum_loop", "@maxnum_nnan_loop")
+                    .replace("call float @llvm.fmaximumnum.f32", "call nnan float @llvm.fmaximumnum.f32");
+
+            MethodHandle minNumNnanH = LlvmToBytecodeCompiler.compileIr(minNumNnan, "minnum_nnan_loop");
+            assertTrue(LlvmToBytecodeCompiler.lastHyperLaneReport().vectorized());
+            assertEquals("minLoop", LlvmToBytecodeCompiler.lastHyperLaneReport().pattern());
+
+            MethodHandle maxNumNnanH = LlvmToBytecodeCompiler.compileIr(maxNumNnan, "maxnum_nnan_loop");
+            assertTrue(LlvmToBytecodeCompiler.lastHyperLaneReport().vectorized());
+            assertEquals("maxLoop", LlvmToBytecodeCompiler.lastHyperLaneReport().pattern());
+
+            for (int i = 0; i < n; i++) {
+                Unsafe.putFloat(a2 + (long) i * Float.BYTES, (float) (i * 3 - 7));
+                Unsafe.putFloat(b2 + (long) i * Float.BYTES, (float) (10 - i * 2));
+            }
+
+            minNumNnanH.invokeExact(a2, b2, out2, n);
+            for (int i = 0; i < n; i++) {
+                float av2 = (float) (i * 3 - 7);
+                float bv2 = (float) (10 - i * 2);
+                assertEquals(Math.min(av2, bv2), Unsafe.getFloat(out2 + (long) i * Float.BYTES), 0.0f,
+                        "fminimumnum nnan at index " + i);
+            }
+
+            maxNumNnanH.invokeExact(a2, b2, out2, n);
+            for (int i = 0; i < n; i++) {
+                float av2 = (float) (i * 3 - 7);
+                float bv2 = (float) (10 - i * 2);
+                assertEquals(Math.max(av2, bv2), Unsafe.getFloat(out2 + (long) i * Float.BYTES), 0.0f,
+                        "fmaximumnum nnan at index " + i);
+            }
+        } finally {
+            Unsafe.freeMemory(a2);
+            Unsafe.freeMemory(b2);
+            Unsafe.freeMemory(out2);
         }
     }
 }

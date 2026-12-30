@@ -9,6 +9,9 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
 
+/**
+ * An immutable long keyed map backed by stable values.
+ */
 public final class StableLongMap<V> {
     private static final Object NULL = new Object();
     private static final MethodHandle GET;
@@ -56,6 +59,9 @@ public final class StableLongMap<V> {
         return (int) (h ^ (h >>> 16));
     }
 
+    /**
+     * Returns the current value for the given key or index, or the default when it has not been set.
+     */
     @ForceInline
     @SuppressWarnings("unchecked")
     public V get(long key) {
@@ -70,6 +76,9 @@ public final class StableLongMap<V> {
         }
     }
 
+    /**
+     * Returns whether the map contains the given key.
+     */
     @ForceInline
     public boolean containsKey(long key) {
         int slot = mix(key) & mask;
@@ -80,24 +89,39 @@ public final class StableLongMap<V> {
         }
     }
 
+    /**
+     * Returns a method handle to the getter.
+     */
     public MethodHandle asMethodHandle() {
         return getterHandle();
     }
 
+    /**
+     * Returns a method handle to the getter.
+     */
     public MethodHandle getterHandle() {
         return GET.bindTo(this);
     }
 
+    /**
+     * Creates a builder for an immutable map.
+     */
     public static <V> Builder<V> builder() {
         return new Builder<>();
     }
 
+    /**
+     * Builds an immutable stable map.
+     */
     public static final class Builder<V> {
         private long[] keys = new long[8];
         private Object[] values = new Object[8];
         private final Set<Long> seen = new HashSet<>();
         private int size;
 
+        /**
+         * Adds an entry to the builder. Duplicate keys fail.
+         */
         public Builder<V> put(long key, V value) {
             if (!seen.add(key)) throw new IllegalArgumentException("Duplicate key: " + key);
             if (size == keys.length) {
@@ -112,6 +136,9 @@ public final class StableLongMap<V> {
             return this;
         }
 
+        /**
+         * Builds an immutable map from the accumulated entries.
+         */
         public StableLongMap<V> freeze() {
             return new StableLongMap<>(Arrays.copyOf(keys, size), Arrays.copyOf(values, size));
         }

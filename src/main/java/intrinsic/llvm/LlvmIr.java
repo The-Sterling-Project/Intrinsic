@@ -114,6 +114,14 @@ public final class LlvmIr {
             return (flags & REASSOC) != 0;
         }
 
+        public static boolean canContract(int flags) {
+            return (flags & CONTRACT) != 0;
+        }
+
+        public static boolean n(int flags) {
+            return canReassociate(flags);
+        }
+
         public static int parseBit(String token) {
             return switch (token) {
                 case "nnan" -> NNAN;
@@ -219,6 +227,9 @@ public final class LlvmIr {
     public record FloatConst(double value, IrType type) implements IrOperand {
         public FloatConst {
             Objects.requireNonNull(type, "type");
+            if (type == IrType.F32) {
+                value = (float) value;
+            }
         }
 
         public boolean isPositiveZero() {
@@ -249,23 +260,36 @@ public final class LlvmIr {
         }
     }
 
-    public record IrFunction(String name, IrType returnType, List<IrParam> params, List<IrBlock> blocks) {
+    public record IrFunction(String name, IrType returnType, List<IrParam> params, List<IrBlock> blocks,
+                             boolean alwaysInline, boolean inlineHint, boolean noInline) {
         public IrFunction {
             Objects.requireNonNull(name, "name");
             Objects.requireNonNull(returnType, "returnType");
             params = List.copyOf(params);
             blocks = List.copyOf(blocks);
         }
+
+        public IrFunction(String name, IrType returnType, List<IrParam> params, List<IrBlock> blocks) {
+            this(name, returnType, params, blocks, false, false, false);
+        }
     }
 
-    public record IrParam(IrType type, String name, boolean noalias) {
+    public record IrParam(IrType type, String name, boolean noalias, String heapArrayClassName) {
         public IrParam {
             Objects.requireNonNull(type, "type");
             Objects.requireNonNull(name, "name");
         }
 
+        public IrParam(IrType type, String name, boolean noalias) {
+            this(type, name, noalias, null);
+        }
+
         public IrParam(IrType type, String name) {
-            this(type, name, false);
+            this(type, name, false, null);
+        }
+
+        public boolean isHeapArray() {
+            return heapArrayClassName != null;
         }
     }
 
@@ -297,7 +321,26 @@ public final class LlvmIr {
         }
     }
 
-    public sealed interface IrInst permits BinOp, FNeg, ICmp, FCmp, Cast, Select, Gep, Load, Store, Call {}
+    public sealed interface IrInst permits Alloca, BinOp, FNeg, ICmp, FCmp, Cast, Select, Gep, Load, Store, Call, Freeze {}
+
+    public record Alloca(String dest, IrType allocType, int arrayCount, int align) implements IrInst {
+        public Alloca {
+            Objects.requireNonNull(dest, "dest");
+            Objects.requireNonNull(allocType, "allocType");
+            if (arrayCount < 1) {
+                throw new IllegalArgumentException("Invalid alloca array count: " + arrayCount);
+            }
+            validateAlign(align);
+        }
+
+        public Alloca(String dest, IrType allocType) {
+            this(dest, allocType, 1, 0);
+        }
+
+        public int byteSize() {
+            return Math.multiplyExact(allocType.byteSize, arrayCount);
+        }
+    }
 
     public record BinOp(String dest, String op, IrType type, IrOperand lhs, IrOperand rhs, int flags) implements IrInst {
         public BinOp {
@@ -453,7 +496,15 @@ public final class LlvmIr {
         }
     }
 
-    public sealed interface IrTerminator permits Ret, Br, CondBr, Unreachable {}
+    public record Freeze(String dest, IrType type, IrOperand value) implements IrInst {
+        public Freeze {
+            Objects.requireNonNull(dest, "dest");
+            Objects.requireNonNull(type, "type");
+            Objects.requireNonNull(value, "value");
+        }
+    }
+
+    public sealed interface IrTerminator permits Ret, Br, CondBr, Switch, Unreachable {}
 
     public record Ret(IrType type, IrOperand value) implements IrTerminator {
         public Ret {
@@ -472,6 +523,21 @@ public final class LlvmIr {
             Objects.requireNonNull(cond, "cond");
             Objects.requireNonNull(trueTarget, "trueTarget");
             Objects.requireNonNull(falseTarget, "falseTarget");
+        }
+    }
+
+    public record SwitchCase(long value, String target) {
+        public SwitchCase {
+            Objects.requireNonNull(target, "target");
+        }
+    }
+
+    public record Switch(IrType type, IrOperand value, String defaultTarget, List<SwitchCase> cases) implements IrTerminator {
+        public Switch {
+            Objects.requireNonNull(type, "type");
+            Objects.requireNonNull(value, "value");
+            Objects.requireNonNull(defaultTarget, "defaultTarget");
+            cases = List.copyOf(cases);
         }
     }
 

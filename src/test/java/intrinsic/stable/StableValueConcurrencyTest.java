@@ -11,7 +11,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
-public class StableComprehensiveTest {
+public class StableValueConcurrencyTest {
     @BeforeAll
     static void init() {
         Intrinsic.initialize();

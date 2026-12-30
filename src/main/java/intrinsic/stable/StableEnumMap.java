@@ -9,6 +9,9 @@ import java.util.Objects;
 import java.util.function.Supplier;
 import jdk.internal.misc.Unsafe;
 
+/**
+ * A map from enum keys to values where each key can be bound once.
+ */
 public final class StableEnumMap<E extends Enum<E>, V> {
     private static final Unsafe U = Unsafe.getUnsafe();
     private static final Object NULL = new Object();
@@ -27,6 +30,9 @@ public final class StableEnumMap<E extends Enum<E>, V> {
     private final Object[] values;
     private final Class<E> enumType;
 
+    /**
+     * Creates a new instance.
+     */
     public StableEnumMap(Class<E> enumType) {
         if (enumType == null) throw new IllegalArgumentException("enumType is null");
         this.enumType = enumType;
@@ -49,12 +55,18 @@ public final class StableEnumMap<E extends Enum<E>, V> {
         return v == NULL ? null : v;
     }
 
+    /**
+     * Returns the stored value for {@code key}, or {@code null} when not yet set.
+     */
     @ForceInline
     @SuppressWarnings("unchecked")
     public V get(E key) {
         return (V) getByOrdinal(ordinal(key));
     }
 
+    /**
+     * Returns whether the value has been published.
+     */
     @ForceInline
     public boolean isSet(E key) {
         int ord = ordinal(key);
@@ -63,6 +75,9 @@ public final class StableEnumMap<E extends Enum<E>, V> {
         return U.getReferenceAcquire(values, offset) != null;
     }
 
+    /**
+     * Publishes a value once for the given key. Later calls fail.
+     */
     @ForceInline
     public void putOnce(E key, V value) {
         int ord = ordinal(key);
@@ -76,6 +91,9 @@ public final class StableEnumMap<E extends Enum<E>, V> {
         U.putReferenceRelease(values, offset, (value == null) ? NULL : value);
     }
 
+    /**
+     * Returns the current value, or computes and publishes one if needed.
+     */
     @ForceInline
     @SuppressWarnings("unchecked")
     public V orElseSet(E key, Supplier<? extends V> supplier) {
@@ -95,15 +113,24 @@ public final class StableEnumMap<E extends Enum<E>, V> {
         Object v = values[ordinal];
         if (v != null) return v == NULL ? null : (V) v;
         V computed = supplier.get();
+        if (values[ordinal] != null) {
+            throw new IllegalStateException("StableEnumMap key already set during supplier computation: " + ordinal);
+        }
         long offset = Unsafe.ARRAY_OBJECT_BASE_OFFSET + ((long) ordinal * Unsafe.ARRAY_OBJECT_INDEX_SCALE);
         U.putReferenceRelease(values, offset, (computed == null) ? NULL : computed);
         return computed;
     }
 
+    /**
+     * Returns a method handle to the getter.
+     */
     public MethodHandle asMethodHandle() {
         return getterHandle();
     }
 
+    /**
+     * Returns a method handle to the getter.
+     */
     public MethodHandle getterHandle() {
         return GET_BY_ORDINAL.bindTo(this);
     }

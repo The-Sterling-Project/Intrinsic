@@ -42,16 +42,42 @@ dependencies {
 	jmhAnnotationProcessor 'org.openjdk.jmh:jmh-generator-annprocess:1.37'
 }
 
+def javaHome = System.getProperty('java.home')
+def jvmciPresent = new File(javaHome, "jmods/jdk.internal.vm.ci.jmod").exists()
+
 tasks.named('test') {
 	useJUnitPlatform()
-	jvmArgs = [
-			'--add-modules=jdk.incubator.vector',
+	def args = [
+			'--add-modules=jdk.incubator.vector' + (jvmciPresent ? ',jdk.internal.vm.ci' : ''),
 			'--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED',
 			'--add-exports=java.base/jdk.internal.vm.annotation=ALL-UNNAMED',
-			'--add-exports=java.base/jdk.internal.classfile.components=ALL-UNNAMED',
-			'--enable-native-access=ALL-UNNAMED',
-			'-Dintrinsic.debug=false'
+			'--add-exports=java.base/jdk.internal.vm.vector=ALL-UNNAMED',
+			'--add-exports=java.base/jdk.internal.classfile.components=ALL-UNNAMED'
 	]
+	if (jvmciPresent) {
+		args.addAll([
+				'--add-exports=jdk.internal.vm.ci/jdk.vm.ci.runtime=ALL-UNNAMED',
+				'--add-exports=jdk.internal.vm.ci/jdk.vm.ci.code=ALL-UNNAMED',
+				'--add-exports=jdk.internal.vm.ci/jdk.vm.ci.hotspot=ALL-UNNAMED',
+				'--add-exports=jdk.internal.vm.ci/jdk.vm.ci.meta=ALL-UNNAMED'
+		])
+	}
+	args.addAll([
+			'--enable-native-access=ALL-UNNAMED',
+			'-XX:+UseSerialGC',
+			'-Dintrinsic.debug=false'
+	])
+	jvmArgs = args
+}
+
+tasks.named('compileJava', JavaCompile) {
+	options.encoding = 'UTF-8'
+	options.compilerArgs.addAll([
+			"--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
+			"--add-exports", "java.base/jdk.internal.vm.annotation=ALL-UNNAMED",
+			"--add-exports", "java.base/jdk.internal.vm.vector=ALL-UNNAMED",
+			"--add-exports", "java.base/jdk.internal.classfile.components=ALL-UNNAMED"
+	])
 }
 
 tasks.named('compileJmhJava', JavaCompile) {
@@ -90,6 +116,94 @@ tasks.register('jmh', JavaExec) {
 	]
 }
 
+def normalizeNativeOs = { String osName ->
+	def os = osName.toLowerCase(java.util.Locale.ROOT)
+	if (os.contains('linux')) return 'linux'
+	if (os.contains('windows')) return 'windows'
+	if (os.contains('mac') || os.contains('darwin')) return 'macos'
+	return os.replaceAll('[^a-z0-9]+', '_')
+}
+
+def normalizeNativeArch = { String archName ->
+	def arch = archName.toLowerCase(java.util.Locale.ROOT)
+	if (arch == 'amd64' || arch == 'x86_64') return 'x86_64'
+	if (arch == 'aarch64' || arch == 'arm64') return 'aarch64'
+	return arch.replaceAll('[^a-z0-9]+', '_')
+}
+
+def isClangOnPath = {
+	try {
+		def p = ['clang', '--version'].execute()
+		p.consumeProcessOutput()
+		return p.waitFor() == 0
+	} catch (Throwable ignored) {
+		return false
+	}
+}
+
+def nativeBootstrapOut = layout.buildDirectory.dir('generated/native-bootstrap')
+
+tasks.register('buildNativeBootstrap') {
+	inputs.file('src/main/c/intrinsic_bootstrap.c')
+	inputs.property('javaHome', System.getProperty('java.home'))
+	inputs.property('hostOs', System.getProperty('os.name'))
+	inputs.property('hostArch', System.getProperty('os.arch'))
+	outputs.dir(nativeBootstrapOut)
+
+	doLast {
+		def outDir = nativeBootstrapOut.get().asFile
+		outDir.deleteDir()
+		outDir.mkdirs()
+
+		def nativeDir = new File(outDir, 'META-INF/native')
+		nativeDir.mkdirs()
+		def sourceFile = inputs.files.singleFile
+		java.nio.file.Files.copy(sourceFile.toPath(), new File(nativeDir, 'intrinsic_bootstrap.c').toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+
+		def clangOk = isClangOnPath()
+		def javaHomePath = System.getProperty('java.home')
+		def includeDir = new File(javaHomePath, 'include')
+		def jniHeader = new File(includeDir, 'jni.h')
+		if (!clangOk || !jniHeader.isFile()) {
+			logger.lifecycle("Skipping native bootstrap compile (clangAvailable=${clangOk}, jniHeader=${jniHeader})")
+			return
+		}
+
+		def os = normalizeNativeOs(System.getProperty('os.name', ''))
+		def arch = normalizeNativeArch(System.getProperty('os.arch', ''))
+		def platformInclude = os == 'linux' ? 'linux' : (os == 'windows' ? 'win32' : (os == 'macos' ? 'darwin' : os))
+		def platformIncludeDir = new File(includeDir, platformInclude)
+		if (!platformIncludeDir.isDirectory()) {
+			logger.lifecycle("Skipping native bootstrap compile (missing platform include dir: ${platformIncludeDir})")
+			return
+		}
+
+		def libName = System.mapLibraryName('intrinsic_bootstrap')
+		def platformDir = new File(nativeDir, "${os}-${arch}")
+		platformDir.mkdirs()
+		def outLib = new File(platformDir, libName)
+
+		def cmd = ['clang', '-std=c11', '-O2', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables']
+		if (os == 'macos') {
+			cmd.addAll(['-fPIC', '-dynamiclib'])
+		} else if (os == 'linux') {
+			cmd.addAll(['-fPIC', '-shared'])
+		} else {
+			cmd.add('-shared')
+		}
+		cmd.addAll(['-I', includeDir.absolutePath, '-I', platformIncludeDir.absolutePath, '-o', outLib.absolutePath, sourceFile.absolutePath])
+
+		def proc = new ProcessBuilder(cmd).directory(sourceFile.parentFile).redirectErrorStream(true).start()
+		def output = new String(proc.inputStream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
+		def exit = proc.waitFor()
+		if (exit != 0) {
+			throw new GradleException("Failed to compile native bootstrap stub (exit ${exit}):\n${output}")
+		}
+	}
+}
+
+sourceSets.main.resources.srcDir(tasks.named('buildNativeBootstrap'))
+
 processResources {
 	def version = project.version
 	inputs.property "version", version
@@ -110,11 +224,13 @@ tasks.withType(JavaCompile).configureEach {
 
 tasks.withType(Javadoc).configureEach {
 	options.encoding = "UTF-8"
-	options.addStringOption('Xdoclint:none', '-quiet')
-	options.addStringOption('-add-exports', 'java.base/jdk.internal.misc=ALL-UNNAMED')
-	options.addStringOption('-add-exports', 'java.base/jdk.internal.vm.annotation=ALL-UNNAMED')
-	options.addStringOption('-add-exports', 'java.base/jdk.internal.classfile.components=ALL-UNNAMED')
-	failOnError = false
+	options.addMultilineStringsOption('-add-exports').setValue([
+			'java.base/jdk.internal.misc=ALL-UNNAMED',
+			'java.base/jdk.internal.vm.annotation=ALL-UNNAMED',
+			'java.base/jdk.internal.vm.vector=ALL-UNNAMED',
+			'java.base/jdk.internal.classfile.components=ALL-UNNAMED'
+	])
+	failOnError = true
 }
 
 java {
@@ -128,6 +244,12 @@ jar {
 
 	from("LICENSE") {
 		rename { "${it}_$projectName"}
+	}
+	from("THIRD_PARTY_NOTICES.md") {
+		rename { "${it}_$projectName" }
+	}
+	into("META-INF") {
+		from("DOCS.md")
 	}
 }
 
@@ -145,7 +267,7 @@ mavenPublishing {
 
 	pom {
 		name = "Intrinsic"
-		description = "A lightweight Java 25+ library and Fabric mod for accessing jdk.internal.misc.Unsafe, java.base hidden classes with VM annotations, and the Vector API without runtime flags."
+		description = "A Java 25+ library and mod providing zero-flag access to jdk.internal.misc.Unsafe, java.base hidden classes with VM annotations, 5-type SIMD vector kernels, HyperLane LLVM-to-JVM auto-vectorization, JVMCI/FFM native binding, and bytecode optimization passes."
 		inceptionYear = "2026"
 		url = "https://${ghHost}/${repoSlug}"
 		licenses {

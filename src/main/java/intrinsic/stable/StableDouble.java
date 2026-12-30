@@ -8,6 +8,9 @@ import java.lang.invoke.MethodType;
 import java.util.function.DoubleSupplier;
 import jdk.internal.misc.Unsafe;
 
+/**
+ * A double value that can be published once and then read as a stable value.
+ */
 public final class StableDouble {
     private static final Unsafe U = Unsafe.getUnsafe();
     private static final long SET_OFFSET = U.objectFieldOffset(StableDouble.class, "set");
@@ -28,9 +31,15 @@ public final class StableDouble {
     @Stable
     private int set;
 
+    /**
+     * Creates a new instance.
+     */
     public StableDouble() {
     }
 
+    /**
+     * Returns the stored value, or throws {@link IllegalStateException} when not yet set.
+     */
     @ForceInline
     public double get() {
         if (U.getIntAcquire(this, SET_OFFSET) == 0) {
@@ -40,11 +49,17 @@ public final class StableDouble {
         return Double.longBitsToDouble(bits);
     }
 
+    /**
+     * Returns whether the value has been published.
+     */
     @ForceInline
     public boolean isSet() {
         return U.getIntAcquire(this, SET_OFFSET) != 0;
     }
 
+    /**
+     * Publishes a value once. Later calls fail.
+     */
     @ForceInline
     public void setOnce(double value) {
         if (set != 0) {
@@ -63,6 +78,9 @@ public final class StableDouble {
         U.putIntRelease(this, SET_OFFSET, 1);
     }
 
+    /**
+     * Returns the current value, or computes and publishes one if needed.
+     */
     @ForceInline
     public double orElseSet(DoubleSupplier supplier) {
         if (supplier == null) throw new IllegalArgumentException("supplier is null");
@@ -79,6 +97,9 @@ public final class StableDouble {
             return Double.longBitsToDouble(bits);
         }
         double v = supplier.getAsDouble();
+        if (set != 0) {
+            throw new IllegalStateException("StableDouble already set during supplier computation");
+        }
         long bits = Double.doubleToRawLongBits(v);
         hi = (int) (bits >>> 32);
         lo = (int) bits;
@@ -86,10 +107,16 @@ public final class StableDouble {
         return v;
     }
 
+    /**
+     * Returns a method handle to the getter.
+     */
     public MethodHandle asMethodHandle() {
         return getterHandle();
     }
 
+    /**
+     * Returns a method handle to the getter.
+     */
     public MethodHandle getterHandle() {
         return GET.bindTo(this);
     }

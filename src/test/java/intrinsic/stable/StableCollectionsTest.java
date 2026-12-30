@@ -83,5 +83,13 @@ public class StableCollectionsTest {
         rf.reload(StableFlags.ofBooleans(false, true));
         assertFalse(rf.get().getBoolean(0));
         assertTrue(rf.get().getBoolean(1));
+
+        assertThrows(NullPointerException.class, () -> StableFlags.of((int[]) null));
+        assertThrows(NullPointerException.class, () -> StableFlags.ofBooleans((boolean[]) null));
+        assertThrows(IndexOutOfBoundsException.class, () -> new StableIntArray(2).setOnce(-1, 1));
+        assertThrows(IndexOutOfBoundsException.class, () -> new StableLongArray(2).setOnce(2, 1L));
+        assertThrows(IndexOutOfBoundsException.class, () -> new StableFloatArray(2).setOnce(-1, 1f));
+        assertThrows(IndexOutOfBoundsException.class, () -> new StableDoubleArray(2).setOnce(2, 1d));
+        assertThrows(IndexOutOfBoundsException.class, () -> new StableObjectArray<>(2).setOnce(2, "x"));
     }
 }

@@ -10,7 +10,7 @@ import jdk.internal.vm.annotation.Stable;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
-public class StandaloneIntrinsicTest {
+public class IntrinsicBootstrapIntegrationTest {
     static final class Template {
         @Stable
         static int value = 41;

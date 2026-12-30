@@ -33,6 +33,12 @@ import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
+/**
+ * Binds Java methods to native symbols or inline C/C++ sources using the Foreign Function and Memory API.
+ *
+ * <p>Methods may be bound individually with {@link #bind(Class, String)} overloads or as a generated implementation
+ * via {@link #create(Class)}.
+ */
 public final class NativeIntrinsicBinder {
     private static final Cleaner CLEANER = Cleaner.create();
     private static volatile MethodHandle CLEAR_CACHE;
@@ -40,6 +46,13 @@ public final class NativeIntrinsicBinder {
     private NativeIntrinsicBinder() {
     }
 
+    /**
+     * Ensures native access is enabled for the given module.
+     *
+     * @param module the module to unlock for native access
+     * @throws IllegalArgumentException if {@code module} is {@code null}
+     * @throws IllegalStateException if native access cannot be enabled
+     */
     public static void enableNativeAccess(Module module) {
         if (module == null) {
             throw new IllegalArgumentException("module is null");
@@ -57,34 +70,70 @@ public final class NativeIntrinsicBinder {
         }
     }
 
+    /**
+     * Binds a static annotated native method using its inferred descriptor.
+     *
+     * @param owner the class declaring the annotated method
+     * @param methodName the method name
+     * @return a method handle for the bound native target
+     * @throws IllegalArgumentException if the arguments are invalid
+     * @throws NativeBindingException if binding fails
+     */
+    public static MethodHandle bind(Class<?> owner, String methodName) {
+        return bind(owner, methodName, null, null);
+    }
+
+    /**
+     * Binds a static annotated native method using the provided native descriptor.
+     *
+     * @param owner the class declaring the annotated method
+     * @param methodName the method name
+     * @param descriptor the native function descriptor to use
+     * @return a method handle for the bound native target
+     * @throws IllegalArgumentException if the arguments are invalid
+     * @throws NativeBindingException if binding fails
+     */
     public static MethodHandle bind(Class<?> owner, String methodName, FunctionDescriptor descriptor) {
         return bind(owner, methodName, null, descriptor);
     }
 
+    /**
+     * Binds a static annotated native method.
+     *
+     * @param owner the class declaring the annotated method
+     * @param methodName the method name
+     * @param methodType the Java method type to select, or {@code null} to infer it
+     * @param descriptor the native function descriptor to use, or {@code null} to infer it
+     * @return a method handle for the bound native target
+     * @throws IllegalArgumentException if the arguments are invalid
+     * @throws NativeBindingException if binding fails
+     */
     public static MethodHandle bind(Class<?> owner, String methodName, MethodType methodType, FunctionDescriptor descriptor) {
         if (owner == null) throw new IllegalArgumentException("owner is null");
         if (methodName == null || methodName.isBlank()) throw new IllegalArgumentException("methodName is null/blank");
-        if (descriptor == null) throw new IllegalArgumentException("descriptor is null for " + owner.getName() + "#" + methodName);
 
         Method method = findAnnotatedMethod(owner, methodName, methodType);
         NativeIntrinsic ann = method.getAnnotation(NativeIntrinsic.class);
-        if (ann == null) {
-            throw new IllegalArgumentException("Method is not annotated with @NativeIntrinsic: " + signature(method));
-        }
         validateSupportedTypes(method);
-        validateCriticalOptions(ann, descriptor);
-        enableNativeAccess(owner.getModule());
+        FunctionDescriptor resolved = descriptor != null ? descriptor : descriptorFor(method, ann);
+        validateCriticalOptions(ann, resolved);
+        validateDescriptorCompatibility(method, resolved, ann.allowHeapAccess());
+        if (hasSource(ann)) {
+            return bindSource(owner, method, ann, resolved, true);
+        }
+        descriptor = resolved;
 
         Throwable failure;
         try {
-            Optional<MemorySegment> symbol = lookupSymbol(owner, ann);
+            enableNativeAccess(owner.getModule());
+            Optional<MemorySegment> symbol = lookupSymbol(owner, method, ann);
             if (symbol.isPresent()) {
                 Linker.Option[] options = ann.critical() ? new Linker.Option[]{Linker.Option.critical(ann.allowHeapAccess())} : new Linker.Option[0];
                 MethodHandle downcall = Linker.nativeLinker().downcallHandle(symbol.get(), descriptor, options);
                 downcall = adaptForJavaSignature(downcall, method, descriptor, ann.allowHeapAccess());
                 return wrapTrampoline(downcall);
             }
-            failure = new IllegalStateException("Native symbol not found: " + ann.symbol()
+            failure = new IllegalStateException("Native symbol not found: " + resolvedSymbolName(method, ann)
                     + (ann.library().isBlank() ? "" : " in library '" + ann.library() + "'"));
         } catch (Throwable t) {
             failure = t;
@@ -98,17 +147,29 @@ public final class NativeIntrinsicBinder {
                 MethodHandle mh = unreflectFallback(owner, fallbackMethod);
                 return wrapTrampoline(mh.asType(mt));
             } catch (Throwable t) {
-                NativeBindingException ex = new NativeBindingException("Failed to bind native symbol '" + ann.symbol()
+                NativeBindingException ex = new NativeBindingException("Failed to bind native symbol '" + resolvedSymbolName(method, ann)
                         + "' and fallback '" + fallback + "' for " + signature(method), failure);
                 ex.addSuppressed(t);
                 throw ex;
             }
         }
 
+        // Keep UnsatisfiedLinkError and other linkage failures as the cause
         if (failure instanceof RuntimeException re) throw re;
-        throw new NativeBindingException("Failed to bind native symbol '" + ann.symbol() + "' for " + signature(method), failure);
+        throw new NativeBindingException("Failed to bind native symbol '" + resolvedSymbolName(method, ann) + "' for " + signature(method), failure);
     }
 
+    /**
+     * Binds raw machine code as a native downcall.
+     *
+     * @param machineCode executable machine code bytes
+     * @param descriptor the native function descriptor
+     * @param critical whether to use the critical calling convention
+     * @param allowHeapAccess whether a critical call may access heap memory
+     * @return a method handle for the bound machine code
+     * @throws IllegalArgumentException if the arguments are invalid
+     * @throws NativeBindingException if binding fails
+     */
     public static MethodHandle bindMachineCode(byte[] machineCode, FunctionDescriptor descriptor, boolean critical, boolean allowHeapAccess) {
         if (machineCode == null || machineCode.length == 0) throw new IllegalArgumentException("machineCode is empty");
         if (descriptor == null) throw new IllegalArgumentException("descriptor is null");
@@ -120,9 +181,10 @@ public final class NativeIntrinsicBinder {
         try {
             Linker.Option[] options = critical ? new Linker.Option[]{Linker.Option.critical(allowHeapAccess)} : new Linker.Option[0];
             MethodHandle downcall = Linker.nativeLinker().downcallHandle(code, descriptor, options);
-            MethodHandle wrapped = wrapTrampoline(downcall);
-            // Register downcall (not wrapped) so a derived handle (e.g. insertArguments) keeps code alive.
-            CLEANER.register(downcall, new ExecutableReleaser(code));
+            Object token = new Object();
+            MethodHandle wrapped = wrapTrampoline(downcall, token);
+            // Register on the token kept alive by reachabilityFence inside the trampoline so C2 cannot munmap during a call
+            CLEANER.register(token, new ExecutableReleaser(code.address(), code.byteSize()));
             return wrapped;
         } catch (Throwable t) {
             freeExecutableQuietly(code);
@@ -131,12 +193,25 @@ public final class NativeIntrinsicBinder {
         }
     }
 
-    private static final class ExecutableReleaser implements Runnable {
-        private final MemorySegment page;
-        private ExecutableReleaser(MemorySegment page) { this.page = page; }
-        @Override public void run() { freeExecutableQuietly(page); }
+    private record ExecutableReleaser(long address, long byteSize) implements Runnable {
+        @Override
+        public void run() {
+            if (address == 0L || address == -1L || byteSize <= 0L) {
+                return;
+            }
+            freeExecutableQuietly(MemorySegment.ofAddress(address).reinterpret(byteSize));
+        }
     }
 
+    /**
+     * Creates an implementation of an interface whose abstract methods are annotated with {@link NativeIntrinsic}.
+     *
+     * @param <T> the interface type
+     * @param specInterface the interface to implement
+     * @return a generated implementation of the interface
+     * @throws IllegalArgumentException if the interface or its annotations are invalid
+     * @throws NativeBindingException if binding or code generation fails
+     */
     public static <T> T create(Class<T> specInterface) {
         if (specInterface == null) throw new IllegalArgumentException("specInterface is null");
         if (!specInterface.isInterface()) throw new IllegalArgumentException("specInterface must be an interface: " + specInterface.getName());
@@ -162,16 +237,21 @@ public final class NativeIntrinsicBinder {
             validateSupportedTypes(method);
             FunctionDescriptor descriptor = descriptorFor(method, ann);
             validateCriticalOptions(ann, descriptor);
+            validateDescriptorCompatibility(method, descriptor, ann.allowHeapAccess());
+            if (hasSource(ann)) {
+                targets[i] = bindSource(specInterface, method, ann, descriptor, false);
+                continue;
+            }
             Throwable failure;
             try {
-                Optional<MemorySegment> symbol = lookupSymbol(specInterface, ann);
+                Optional<MemorySegment> symbol = lookupSymbol(specInterface, method, ann);
                 if (symbol.isPresent()) {
                     Linker.Option[] options = ann.critical() ? new Linker.Option[]{Linker.Option.critical(ann.allowHeapAccess())} : new Linker.Option[0];
                     MethodHandle downcall = Linker.nativeLinker().downcallHandle(symbol.get(), descriptor, options);
                     targets[i] = adaptForJavaSignature(downcall, method, descriptor, ann.allowHeapAccess());
                     continue;
                 }
-                failure = new IllegalStateException("Native symbol not found: " + ann.symbol()
+                failure = new IllegalStateException("Native symbol not found: " + resolvedSymbolName(method, ann)
                         + (ann.library().isBlank() ? "" : " in library '" + ann.library() + "'"));
             } catch (Throwable t) {
                 failure = t;
@@ -185,14 +265,14 @@ public final class NativeIntrinsicBinder {
                     targets[i] = mh.asType(mt);
                     continue;
                 } catch (Throwable t) {
-                    NativeBindingException ex = new NativeBindingException("Failed to bind native symbol '" + ann.symbol()
+                    NativeBindingException ex = new NativeBindingException("Failed to bind native symbol '" + resolvedSymbolName(method, ann)
                             + "' and fallback '" + fallback + "' for " + signature(method), failure);
                     ex.addSuppressed(t);
                     throw ex;
                 }
             }
             if (failure instanceof RuntimeException re) throw re;
-            throw new NativeBindingException("Failed to bind native symbol '" + ann.symbol() + "' for " + signature(method), failure);
+            throw new NativeBindingException("Failed to bind native symbol '" + resolvedSymbolName(method, ann) + "' for " + signature(method), failure);
         }
 
         try {
@@ -204,6 +284,76 @@ public final class NativeIntrinsicBinder {
         } catch (Throwable t) {
             throw new NativeBindingException("Failed to create native intrinsic implementation for " + specInterface.getName(), t);
         }
+    }
+
+    private static boolean hasSource(NativeIntrinsic ann) {
+        return (ann.c() != null && !ann.c().isBlank())
+                || (ann.cpp() != null && !ann.cpp().isBlank())
+                || (ann.file() != null && !ann.file().isBlank());
+    }
+
+    private static MethodHandle bindSource(Class<?> owner, Method method, NativeIntrinsic ann, FunctionDescriptor descriptor, boolean wrap) {
+        validateCriticalOptions(ann, descriptor);
+        validateDescriptorCompatibility(method, descriptor, ann.allowHeapAccess());
+        Throwable failure;
+        try {
+            enableNativeAccess(owner.getModule());
+            String symbolName = resolvedSymbolName(method, ann);
+            String source = resolveSource(ann);
+            boolean cpp = (ann.c() == null || ann.c().isBlank())
+                    && ((ann.cpp() != null && !ann.cpp().isBlank()) || isCppFile(ann.file()));
+            intrinsic.jvmci.JvmciNativeInstaller.BindResult bind = cpp
+                    ? intrinsic.jvmci.JvmciNativeInstaller.installOrBindCpp(source, symbolName, method, descriptor, ann.flags(), ann.critical(), ann.allowHeapAccess())
+                    : intrinsic.jvmci.JvmciNativeInstaller.installOrBindC(source, symbolName, method, descriptor, ann.flags(), ann.critical(), ann.allowHeapAccess());
+            if (bind.handle() == null) {
+                // JVMCI blob install path returned without an FFM handle, bind the compiled library if present
+                if (bind.libraryFile() != null && java.nio.file.Files.isRegularFile(bind.libraryFile())) {
+                    MethodHandle h = bindLibrarySymbolForSource(bind.libraryFile(), symbolName, descriptor, ann.critical(), ann.allowHeapAccess());
+                    h = adaptForJavaSignature(h, method, descriptor, ann.allowHeapAccess());
+                    return wrap ? wrapTrampoline(h) : h;
+                }
+                throw new IllegalStateException("No callable handle produced for source binding");
+            }
+            MethodHandle downcall = adaptForJavaSignature(bind.handle(), method, descriptor, ann.allowHeapAccess());
+            return wrap ? wrapTrampoline(downcall) : downcall;
+        } catch (Throwable t) {
+            failure = t;
+        }
+
+        String fallback = ann.fallback();
+        if (fallback != null && !fallback.isBlank()) {
+            try {
+                MethodType mt = MethodType.methodType(method.getReturnType(), method.getParameterTypes());
+                Method fallbackMethod = resolveFallbackMethod(owner, fallback, mt);
+                MethodHandle mh = unreflectFallback(owner, fallbackMethod);
+                return wrap ? wrapTrampoline(mh.asType(mt)) : mh.asType(mt);
+            } catch (Throwable t) {
+                NativeBindingException ex = new NativeBindingException("Failed to bind native source and fallback '" + fallback + "' for " + signature(method), failure);
+                ex.addSuppressed(t);
+                throw ex;
+            }
+        }
+
+        // Keep UnsatisfiedLinkError and other linkage failures as the cause
+        if (failure instanceof RuntimeException re) throw re;
+        throw new NativeBindingException("Failed to bind native source for " + signature(method), failure);
+    }
+
+    private static MethodHandle bindLibrarySymbolForSource(java.nio.file.Path library, String symbolName, FunctionDescriptor descriptor, boolean critical, boolean allowHeapAccess) {
+        SymbolLookup lookup = SymbolLookup.libraryLookup(library, Arena.global());
+        MemorySegment sym = lookup.find(symbolName)
+                .orElseThrow(() -> new IllegalArgumentException("Symbol not found: " + symbolName));
+        Linker.Option[] options = critical ? new Linker.Option[]{Linker.Option.critical(allowHeapAccess)} : new Linker.Option[0];
+        return Linker.nativeLinker().downcallHandle(sym, descriptor, options);
+    }
+
+    private static String resolveSource(NativeIntrinsic ann) throws java.io.IOException {
+        if (ann.c() != null && !ann.c().isBlank()) return ann.c();
+        if (ann.cpp() != null && !ann.cpp().isBlank()) return ann.cpp();
+        if (ann.file() != null && !ann.file().isBlank()) {
+            return java.nio.file.Files.readString(java.nio.file.Path.of(ann.file()));
+        }
+        throw new IllegalArgumentException("No C/C++ source provided");
     }
 
     private static void validateSupportedTypes(Method method) {
@@ -224,6 +374,61 @@ public final class NativeIntrinsicBinder {
         if (descriptor == null) throw new IllegalArgumentException("descriptor is null");
     }
 
+    private static void validateDescriptorCompatibility(Method method, FunctionDescriptor descriptor, boolean allowHeapAccess) {
+        List<MemoryLayout> layouts = descriptor.argumentLayouts();
+        Class<?>[] params = method.getParameterTypes();
+        if (layouts.size() != params.length) {
+            throw new IllegalArgumentException("Descriptor arity " + layouts.size()
+                    + " does not match method arity " + params.length + " for " + signature(method));
+        }
+        for (int i = 0; i < params.length; i++) {
+            validateLayoutCompatibility(method, "parameter " + i, params[i], layouts.get(i), allowHeapAccess);
+        }
+        MemoryLayout retLayout = descriptor.returnLayout().orElse(null);
+        Class<?> ret = method.getReturnType();
+        if (ret == void.class) {
+            if (retLayout != null) {
+                throw new IllegalArgumentException("Void return requires a void descriptor for " + signature(method));
+            }
+        } else {
+            if (retLayout == null) {
+                throw new IllegalArgumentException("Missing descriptor return layout for " + signature(method));
+            }
+            validateLayoutCompatibility(method, "return type", ret, retLayout, false);
+        }
+    }
+
+    private static void validateLayoutCompatibility(Method method, String where, Class<?> javaType,
+                                                    MemoryLayout layout, boolean allowHeapAccess) {
+        if (javaType.isArray()) {
+            if (!isPrimitiveArray(javaType)) {
+                throw new IllegalArgumentException("Unsupported " + where + " " + javaType.getName()
+                        + " (only primitive arrays excluding boolean[] are supported) in " + signature(method));
+            }
+            if (layout instanceof AddressLayout) {
+                if (allowHeapAccess) return;
+                throw new IllegalArgumentException("Primitive array " + where + " requires allowHeapAccess=true for "
+                        + signature(method));
+            }
+            throw new IllegalArgumentException("Unsupported " + where + " " + javaType.getName()
+                    + " for layout " + layout + " in " + signature(method));
+        }
+        if (javaType == MemorySegment.class && layout instanceof AddressLayout) return;
+        if (layout instanceof ValueLayout valueLayout) {
+            boolean matches = (javaType == boolean.class && valueLayout.equals(ValueLayout.JAVA_BOOLEAN))
+                    || (javaType == byte.class && valueLayout.equals(ValueLayout.JAVA_BYTE))
+                    || (javaType == short.class && valueLayout.equals(ValueLayout.JAVA_SHORT))
+                    || (javaType == char.class && valueLayout.equals(ValueLayout.JAVA_CHAR))
+                    || (javaType == int.class && valueLayout.equals(ValueLayout.JAVA_INT))
+                    || (javaType == long.class && valueLayout.equals(ValueLayout.JAVA_LONG))
+                    || (javaType == float.class && valueLayout.equals(ValueLayout.JAVA_FLOAT))
+                    || (javaType == double.class && valueLayout.equals(ValueLayout.JAVA_DOUBLE));
+            if (matches) return;
+        }
+        throw new IllegalArgumentException("Incompatible " + where + " " + javaType.getName()
+                + " for layout " + layout + " in " + signature(method));
+    }
+
     private static final Map<Class<?>, WeakReference<Class<?>>> BASE_INVOKERS = Collections.synchronizedMap(new WeakHashMap<>());
     private static final AtomicLong TRAMPOLINE_ID = new AtomicLong();
 
@@ -234,36 +439,71 @@ public final class NativeIntrinsicBinder {
     }
 
     private static MethodHandle wrapTrampoline(MethodHandle target) {
+        return wrapTrampoline(target, null);
+    }
+
+    private static MethodHandle wrapTrampoline(MethodHandle target, Object cleanerToken) {
         if (target == null) throw new IllegalArgumentException("target is null");
         MethodType type = target.type();
         try {
             String name = "NativeTrampoline$$" + TRAMPOLINE_ID.incrementAndGet();
             ClassDesc owner = ClassDesc.ofInternalName("java/lang/invoke/" + name);
             ClassDesc mhDesc = ClassDesc.ofDescriptor("Ljava/lang/invoke/MethodHandle;");
+            ClassDesc refDesc = ClassDesc.ofDescriptor("Ljava/lang/ref/Reference;");
             MethodTypeDesc mtd = methodTypeDesc(type);
             byte[] bytes = ClassFile.of().build(owner, clb -> {
                 clb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SUPER);
                 clb.withField("TARGET", mhDesc, fb -> fb.withFlags(ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC)
                         .with(RuntimeVisibleAnnotationsAttribute.of(Annotation.of(ClassDesc.ofDescriptor("Ljdk/internal/vm/annotation/Stable;")))));
+                if (cleanerToken != null) {
+                    clb.withField("TOKEN", ConstantDescs.CD_Object, fb -> fb.withFlags(ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC)
+                            .with(RuntimeVisibleAnnotationsAttribute.of(Annotation.of(ClassDesc.ofDescriptor("Ljdk/internal/vm/annotation/Stable;")))));
+                }
                 clb.withMethod("invoke", mtd, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC | ClassFile.ACC_FINAL, mb -> {
                     mb.with(RuntimeVisibleAnnotationsAttribute.of(Annotation.of(ClassDesc.ofDescriptor("Ljdk/internal/vm/annotation/ForceInline;"))));
                     mb.withCode(cb -> {
-                        cb.getstatic(owner, "TARGET", mhDesc);
-                        int slot = 0;
-                        for (Class<?> p : type.parameterList()) {
-                            loadArg(cb, p, slot);
-                            slot += (p == long.class || p == double.class) ? 2 : 1;
+                        if (cleanerToken != null) {
+                            java.lang.classfile.Label tryStart = cb.newLabel();
+                            java.lang.classfile.Label tryEnd = cb.newLabel();
+                            java.lang.classfile.Label handler = cb.newLabel();
+                            cb.labelBinding(tryStart);
+                            cb.getstatic(owner, "TARGET", mhDesc);
+                            int slot = 0;
+                            for (Class<?> p : type.parameterList()) {
+                                loadArg(cb, p, slot);
+                                slot += (p == long.class || p == double.class) ? 2 : 1;
+                            }
+                            cb.invokevirtual(mhDesc, "invokeExact", mtd);
+                            cb.labelBinding(tryEnd);
+                            cb.getstatic(owner, "TOKEN", ConstantDescs.CD_Object);
+                            cb.invokestatic(refDesc, "reachabilityFence", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object));
+                            returnResult(cb, type.returnType());
+                            cb.labelBinding(handler);
+                            cb.getstatic(owner, "TOKEN", ConstantDescs.CD_Object);
+                            cb.invokestatic(refDesc, "reachabilityFence", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object));
+                            cb.athrow();
+                            cb.exceptionCatchAll(tryStart, tryEnd, handler);
+                        } else {
+                            cb.getstatic(owner, "TARGET", mhDesc);
+                            int slot = 0;
+                            for (Class<?> p : type.parameterList()) {
+                                loadArg(cb, p, slot);
+                                slot += (p == long.class || p == double.class) ? 2 : 1;
+                            }
+                            cb.invokevirtual(mhDesc, "invokeExact", mtd);
+                            returnResult(cb, type.returnType());
                         }
-                        cb.invokevirtual(mhDesc, "invokeExact", mtd);
-                        returnResult(cb, type.returnType());
                     });
                 });
             });
-            MethodHandles.Lookup lookup = Intrinsic.definePrivilegedHiddenClass(MethodHandles.class, bytes);
+            MethodHandles.Lookup lookup = Intrinsic.definePrivilegedHiddenClass(MethodHandles.class, bytes, false);
             if (lookup == null) throw new IllegalStateException("Failed to define trampoline in java.base");
             Class<?> impl = lookup.lookupClass();
             lookup.findStaticSetter(impl, "TARGET", MethodHandle.class).invokeExact(target);
-            // invoker is already looked up with 'type'; no asType adapter needed.
+            if (cleanerToken != null) {
+                lookup.findStaticSetter(impl, "TOKEN", Object.class).invokeExact(cleanerToken);
+            }
+            // invoker is already looked up with 'type' , so no asType adapter needed.
             return lookup.findStatic(impl, "invoke", type);
         } catch (RuntimeException e) {
             throw e;
@@ -369,7 +609,7 @@ public final class NativeIntrinsicBinder {
             }
         });
 
-        MethodHandles.Lookup baseLookup = Intrinsic.definePrivilegedHiddenClass(MethodHandles.class, baseBytes);
+        MethodHandles.Lookup baseLookup = Intrinsic.definePrivilegedHiddenClass(MethodHandles.class, baseBytes, false);
         if (baseLookup == null) throw new NativeBindingException("Failed to define generated intrinsic invoker in java.base");
         Class<?> baseClass = baseLookup.lookupClass();
         MethodHandle[] slot = (MethodHandle[]) baseLookup.findStaticGetter(baseClass, "TARGETS", MethodHandle[].class).invoke();
@@ -429,7 +669,7 @@ public final class NativeIntrinsicBinder {
                 }));
             }
         });
-        MethodHandles.Lookup implLookup = ifaceLookup.defineHiddenClassWithClassData(implBytes, List.of(invokers), true, MethodHandles.Lookup.ClassOption.NESTMATE);
+        MethodHandles.Lookup implLookup = ifaceLookup.defineHiddenClassWithClassData(implBytes, List.copyOf(Arrays.asList(invokers)), true, MethodHandles.Lookup.ClassOption.NESTMATE);
         Class<?> impl = implLookup.lookupClass();
         BASE_INVOKERS.put(impl, new WeakReference<>(baseClass));
         return impl;
@@ -525,13 +765,58 @@ public final class NativeIntrinsicBinder {
         return type.isArray() && type.getComponentType().isPrimitive() && type.getComponentType() != boolean.class;
     }
 
-    private static Optional<MemorySegment> lookupSymbol(Class<?> owner, NativeIntrinsic ann) {
-        String symbol = ann.symbol();
+    static String resolvedSymbolName(Method method, NativeIntrinsic ann) {
+        String sym = ann.symbol();
+        return (sym == null || sym.isBlank()) ? method.getName() : sym;
+    }
+
+    private static String windowsDefaultCrtAlias(String symbol, Method method) {
+        if (symbol == null || method == null) return symbol;
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        if (!os.contains("win")) return symbol;
+        // Windows C "long" is 32-bit, while Java long maps to 64-bit (JAVA_LONG).
+        // Alias only exact 64-bit CRT signatures during defaultLookup().
+        if ("labs".equals(symbol) && isLabsLongSignature(method)) return "llabs";
+        if ("strtol".equals(symbol) && isStrtoLongSignature(method)) return "strtoll";
+        if ("strtoul".equals(symbol) && isStrtoLongSignature(method)) return "strtoull";
+        return symbol;
+    }
+
+    private static boolean isLabsLongSignature(Method method) {
+        return method.getReturnType() == long.class
+                && method.getParameterCount() == 1
+                && method.getParameterTypes()[0] == long.class;
+    }
+
+    private static boolean isStrtoLongSignature(Method method) {
+        if (method.getReturnType() != long.class || method.getParameterCount() != 3) {
+            return false;
+        }
+        Class<?>[] params = method.getParameterTypes();
+        return (params[0] == MemorySegment.class || params[0] == long.class)
+                && (params[1] == MemorySegment.class || params[1] == long.class)
+                && params[2] == int.class;
+    }
+
+    static boolean isCppFile(String file) {
+        if (file == null || file.isBlank()) {
+            return false;
+        }
+        if (file.endsWith(".C")) {
+            return true;
+        }
+        String lower = file.toLowerCase(java.util.Locale.ROOT);
+        return lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".cxx");
+    }
+
+    private static Optional<MemorySegment> lookupSymbol(Class<?> owner, Method method, NativeIntrinsic ann) {
+        String symbol = resolvedSymbolName(method, ann);
         if (symbol == null || symbol.isBlank()) throw new IllegalArgumentException("symbol is blank on " + owner.getName());
         String lib = ann.library();
         if (lib == null || lib.isBlank()) {
             SymbolLookup lookup = Linker.nativeLinker().defaultLookup();
-            Optional<MemorySegment> s = lookup.find(symbol);
+            String crtSymbol = windowsDefaultCrtAlias(symbol, method);
+            Optional<MemorySegment> s = lookup.find(crtSymbol);
             if (s.isPresent()) return s;
             return SymbolLookup.loaderLookup().find(symbol);
         }
@@ -553,9 +838,18 @@ public final class NativeIntrinsicBinder {
     private static MethodHandle unreflectFallback(Class<?> owner, Method fallbackMethod) throws IllegalAccessException {
         try {
             return MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).unreflect(fallbackMethod);
-        } catch (IllegalAccessException | SecurityException ignored) {
-            fallbackMethod.setAccessible(true);
-            return MethodHandles.lookup().unreflect(fallbackMethod);
+        } catch (IllegalAccessException | SecurityException first) {
+            try {
+                fallbackMethod.setAccessible(true);
+                return MethodHandles.lookup().unreflect(fallbackMethod);
+            } catch (RuntimeException second) {
+                IllegalAccessException wrapped = new IllegalAccessException(
+                        "Cannot access fallback method " + owner.getName() + "#" + fallbackMethod.getName()
+                                + " (module " + owner.getModule().getName() + ")");
+                wrapped.initCause(second);
+                wrapped.addSuppressed(first);
+                throw wrapped;
+            }
         }
     }
 
@@ -667,13 +961,10 @@ public final class NativeIntrinsicBinder {
             }
             if (arm64) {
                 MethodHandle clearCache = resolveClearCache(linker, libc);
-                if (clearCache != null) {
-                    clearCache.invokeExact(page, page.asSlice(machineCode.length));
-                } else if (!System.getProperty("os.name", "").toLowerCase().contains("mac")) {
-                    if (Boolean.getBoolean("intrinsic.debug")) {
-                        System.err.println("[Intrinsic][NativeIntrinsicBinder] __clear_cache unresolved on Linux ARM64; instruction cache may be stale");
-                    }
+                if (clearCache == null) {
+                    throw new IllegalStateException("__clear_cache unresolved on Linux ARM64; refusing to execute unflushed code");
                 }
+                clearCache.invokeExact(page, page.asSlice(machineCode.length));
             }
             return page;
         } catch (Throwable t) {
@@ -733,6 +1024,18 @@ public final class NativeIntrinsicBinder {
                 int ok = (int) virtualProtect.invokeExact(page, size, PAGE_EXECUTE_READ, old);
                 if (ok == 0) {
                     throw new IllegalStateException("VirtualProtect failed");
+                }
+            }
+            String arch = System.getProperty("os.arch", "").toLowerCase();
+            if (arch.contains("aarch64") || arch.contains("arm64")) {
+                MethodHandle getCurrentProcess = linker.downcallHandle(kernel32.find("GetCurrentProcess").orElseThrow(),
+                        FunctionDescriptor.of(ValueLayout.ADDRESS));
+                MethodHandle flushInstructionCache = linker.downcallHandle(kernel32.find("FlushInstructionCache").orElseThrow(),
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+                MemorySegment process = (MemorySegment) getCurrentProcess.invokeExact();
+                int flushed = (int) flushInstructionCache.invokeExact(process, page, size);
+                if (flushed == 0) {
+                    throw new IllegalStateException("FlushInstructionCache failed");
                 }
             }
             return page;

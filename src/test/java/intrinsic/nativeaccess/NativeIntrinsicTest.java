@@ -276,6 +276,25 @@ public class NativeIntrinsicTest {
         assertThrows(IllegalArgumentException.class, () -> NativeIntrinsicBinder.create(IntArrayReturnOps.class));
     }
 
+    static class BlankSymbolBind {
+        @NativeIntrinsic(fallback = "fb")
+        static int abs(int x) { return -999; }
+        static int fb(int x) { return -1; }
+    }
+
+    @Test
+    void blankSymbolDefaultsToMethodNameAndRecognizesCppExtensions() throws Throwable {
+        var m = BlankSymbolBind.class.getDeclaredMethod("abs", int.class);
+        NativeIntrinsic ann = m.getAnnotation(NativeIntrinsic.class);
+        assertEquals("abs", NativeIntrinsicBinder.resolvedSymbolName(m, ann));
+
+        assertTrue(NativeIntrinsicBinder.isCppFile("kernel.cpp"));
+        assertTrue(NativeIntrinsicBinder.isCppFile("kernel.cc"));
+        assertTrue(NativeIntrinsicBinder.isCppFile("kernel.cxx"));
+        assertTrue(NativeIntrinsicBinder.isCppFile("kernel.C"));
+        assertTrue(!NativeIntrinsicBinder.isCppFile("kernel.c"));
+    }
+
     @Test
     void primitiveArrayParameterTypesStillWork() {
         PrimitiveArrayOps ops = NativeIntrinsicBinder.create(PrimitiveArrayOps.class);

@@ -7,7 +7,7 @@ issueTrackerURL = "https://github.com/The-Sterling-Project/Intrinsic/issues"
 modId = "intrinsic"
 version = "${version}"
 displayName = "Intrinsic"
-description = "Unlocks access to jdk.internal.misc.Unsafe and jdk.incubator.vector for mods without runtime JVM flags."
+description = "Zero-flag access to jdk.internal.misc.Unsafe, java.base hidden classes, 5-type SIMD vector kernels, HyperLane LLVM-to-JVM compilation, native binding, and bytecode optimization passes."
 authors = "ExodusCoder9"
 
 [[dependencies.intrinsic]]

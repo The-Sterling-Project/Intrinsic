@@ -17,7 +17,7 @@ jobs:
           - name: Linux ARM64 (AArch64)
             os: ubuntu-24.04-arm
           - name: macOS ARM64
-            os: macos-latest
+            os: macos-15
           - name: Windows x64
             os: windows-2025
           - name: Windows 11 ARM64
@@ -49,21 +49,6 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
-            winget install -e --id LLVM.LLVM --silent --accept-package-agreements --accept-source-agreements
-          }
-          if (Test-Path "C:\Program Files\LLVM\bin") {
-            echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
-          }
-
-      - name: Make Gradle wrapper executable
-        if: runner.os != 'Windows'
-        run: chmod +x ./gradlew
-
-      - name: Ensure clang (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
           $clang = Get-Command clang -ErrorAction SilentlyContinue
           if (-not $clang) {
             Write-Host "clang not found, installing LLVM..."
@@ -81,6 +66,10 @@ jobs:
             }
           }
           clang --version
+
+      - name: Make Gradle wrapper executable
+        if: runner.os != 'Windows'
+        run: chmod +x ./gradlew
 
       - name: Build and test
         shell: bash

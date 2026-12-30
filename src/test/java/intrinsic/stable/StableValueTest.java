@@ -57,4 +57,31 @@ public class StableValueTest {
         sv.orElseSet(() -> "x");
         assertEquals("x", sv.getterHandle().invoke());
     }
+
+    @Test
+    void stableValueAndIntPublishSafelyAcrossThreads() throws Exception {
+        for (int trial = 0; trial < 200; trial++) {
+            StableValue<int[]> sv = new StableValue<>();
+            StableInt si = new StableInt();
+            int expected = trial + 1;
+            Thread writer = new Thread(() -> {
+                int[] payload = new int[]{expected, expected * 2};
+                sv.setOnce(payload);
+                si.setOnce(expected);
+            });
+            writer.start();
+            while (!sv.isSet()) {
+                Thread.onSpinWait();
+            }
+            int[] read = sv.get();
+            assertNotNull(read);
+            assertEquals(expected, read[0]);
+            assertEquals(expected * 2, read[1]);
+            while (!si.isSet()) {
+                Thread.onSpinWait();
+            }
+            assertEquals(expected, si.get());
+            writer.join();
+        }
+    }
 }

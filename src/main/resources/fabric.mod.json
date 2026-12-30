@@ -3,7 +3,7 @@
 	"id": "intrinsic",
 	"version": "${version}",
 	"name": "Intrinsic",
-	"description": "This mod unlocks access to jdk.internal.misc.unsafe and jdk.incubator.vector for all mods running in the same JVM without adding runtime flags",
+	"description": "Zero-flag access to jdk.internal.misc.Unsafe, java.base hidden classes, 5-type SIMD vector kernels, HyperLane LLVM-to-JVM compilation, native binding, and bytecode optimization passes.",
 	"authors": [
 		"ExodusCoder9"
 	],

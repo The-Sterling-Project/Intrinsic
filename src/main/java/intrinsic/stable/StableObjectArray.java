@@ -9,6 +9,9 @@ import java.util.Objects;
 import java.util.function.Supplier;
 import jdk.internal.misc.Unsafe;
 
+/**
+ * A fixed size object array where each slot can be published once.
+ */
 public final class StableObjectArray<T> {
     private static final Unsafe U = Unsafe.getUnsafe();
     private static final Object NULL = new Object();
@@ -25,16 +28,25 @@ public final class StableObjectArray<T> {
     @Stable
     private final Object[] values;
 
+    /**
+     * Creates a new instance.
+     */
     public StableObjectArray(int length) {
         if (length < 0) throw new IllegalArgumentException("length < 0");
         this.values = new Object[length];
     }
 
+    /**
+     * Returns the number of elements.
+     */
     @ForceInline
     public int length() {
         return values.length;
     }
 
+    /**
+     * Returns the stored value at {@code index}, or throws {@link IllegalStateException} when not yet set.
+     */
     @ForceInline
     @SuppressWarnings("unchecked")
     public T get(int index) {
@@ -45,6 +57,9 @@ public final class StableObjectArray<T> {
         return v == NULL ? null : (T) v;
     }
 
+    /**
+     * Returns whether the value has been published.
+     */
     @ForceInline
     public boolean isSet(int index) {
         Objects.checkIndex(index, values.length);
@@ -52,8 +67,12 @@ public final class StableObjectArray<T> {
         return U.getReferenceAcquire(values, offset) != null;
     }
 
+    /**
+     * Publishes a value once. Later calls fail.
+     */
     @ForceInline
     public void setOnce(int index, T value) {
+        Objects.checkIndex(index, values.length);
         if (values[index] != null) throw new IllegalStateException("StableObjectArray element already set: " + index);
         setOnceSlow(index, value);
     }
@@ -64,6 +83,9 @@ public final class StableObjectArray<T> {
         U.putReferenceRelease(values, offset, (value == null) ? NULL : value);
     }
 
+    /**
+     * Returns the current value, or computes and publishes one if needed.
+     */
     @ForceInline
     @SuppressWarnings("unchecked")
     public T orElseSet(int index, Supplier<? extends T> supplier) {
@@ -82,15 +104,24 @@ public final class StableObjectArray<T> {
         Object v = values[index];
         if (v != null) return v == NULL ? null : (T) v;
         T computed = supplier.get();
+        if (values[index] != null) {
+            throw new IllegalStateException("StableObjectArray element already set during supplier computation: " + index);
+        }
         long offset = Unsafe.ARRAY_OBJECT_BASE_OFFSET + ((long) index * Unsafe.ARRAY_OBJECT_INDEX_SCALE);
         U.putReferenceRelease(values, offset, (computed == null) ? NULL : computed);
         return computed;
     }
 
+    /**
+     * Returns a method handle to the getter.
+     */
     public MethodHandle asMethodHandle() {
         return getterHandle();
     }
 
+    /**
+     * Returns a method handle to the getter.
+     */
     public MethodHandle getterHandle() {
         return GET.bindTo(this);
     }
