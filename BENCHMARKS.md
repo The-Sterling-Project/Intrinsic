@@ -181,7 +181,7 @@ Notes:
 - On this JDK, C2 escape analysis already eliminates the simple merge cases, which is why both pair-merge variants show ~0 B/op.
 - The `pairReturn` case still allocates because `Pair` is created inside the callee (`Shape.pair(...)`) while the current pass rewrites only the annotated method body.
 
-## `IntrinsicBenchmarkRunner` (Intrinsic `0.4.0`, post-hardening, OpenJDK 25.0.5.1, AVX2+FMA)
+## `IntrinsicBenchmarkRunner` (Intrinsic `0.4.1`, post-hardening, OpenJDK 25.0.5.1, AVX2+FMA)
 
 Hardware & methodology:
 - CPU: `13th Gen Intel(R) Core(TM) i5-1334U` (AVX2+FMA, 12 logical CPUs)

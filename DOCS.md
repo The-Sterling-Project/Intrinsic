@@ -1,6 +1,6 @@
 # Intrinsic Docs
 
-A practical guide to every part of Intrinsic `0.4.0` and how it works under the hood.
+A practical guide to every part of Intrinsic `0.4.1` and how it works under the hood.
 
 > **Platform note:** Intrinsic targets HotSpot/JDK internals (`jdk.internal.*`, VM structs). It is not a portable Java SE API. Tested/developed against JDK 25+.
 

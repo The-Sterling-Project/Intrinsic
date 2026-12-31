@@ -204,7 +204,13 @@ tasks.register('buildNativeBootstrap') {
 
 sourceSets.main.resources.srcDir(tasks.named('buildNativeBootstrap'))
 
+def prebuiltNativeDir = file('prebuilt-native')
+if (prebuiltNativeDir.exists()) {
+	sourceSets.main.resources.srcDir(prebuiltNativeDir)
+}
+
 processResources {
+	duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 	def version = project.version
 	inputs.property "version", version
 
@@ -233,6 +239,10 @@ tasks.withType(Javadoc).configureEach {
 	failOnError = true
 }
 
+tasks.withType(Jar).configureEach {
+	duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
 java {
 	sourceCompatibility = JavaVersion.VERSION_25
 	targetCompatibility = JavaVersion.VERSION_25
@@ -250,6 +260,78 @@ jar {
 	}
 	into("META-INF") {
 		from("DOCS.md")
+	}
+}
+
+tasks.register('syncPrebuiltNative') {
+	group = 'build'
+	description = 'Downloads native bootstrap artifacts from the latest successful GitHub Actions build run and extracts META-INF/native/*/* into prebuilt-native/. Run manually before a release.'
+
+	doLast {
+		def repo = 'The-Sterling-Project/Intrinsic'
+		def prebuiltDir = layout.projectDirectory.dir('prebuilt-native').asFile
+		prebuiltDir.mkdirs()
+
+		def tmpDir = java.nio.file.Files.createTempDirectory('intrinsic-prebuilt-native-').toFile()
+		try {
+			def runListProc = new ProcessBuilder('gh', 'run', 'list', '--repo', repo, '--workflow', 'build.yml', '--status', 'success', '--limit', '1', '--json', 'databaseId', '--jq', '.[0].databaseId')
+					.directory(project.projectDir)
+					.redirectErrorStream(true)
+					.start()
+			def runListOut = new String(runListProc.inputStream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim()
+			def runListExit = runListProc.waitFor()
+			if (runListExit != 0 || runListOut.isEmpty()) {
+				throw new GradleException("Failed to resolve latest successful build run via gh (exit ${runListExit}): ${runListOut}")
+			}
+			def runId = runListOut.readLines().find { !it.trim().isEmpty() }?.trim()
+			if (runId == null || runId.isEmpty()) {
+				throw new GradleException("No successful build run ID found for ${repo}")
+			}
+			logger.lifecycle("syncPrebuiltNative: downloading artifacts from ${repo} run ${runId}")
+
+			def downloadProc = new ProcessBuilder('gh', 'run', 'download', runId, '--repo', repo, '--pattern', 'artifacts-*', '--dir', tmpDir.absolutePath)
+					.directory(project.projectDir)
+					.redirectErrorStream(true)
+					.start()
+			def downloadOut = new String(downloadProc.inputStream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
+			def downloadExit = downloadProc.waitFor()
+			if (downloadExit != 0) {
+				throw new GradleException("gh run download failed (exit ${downloadExit}):\n${downloadOut}")
+			}
+
+			def jarFiles = fileTree(tmpDir).matching {
+				include '**/intrinsic-*.jar'
+				exclude '**/*-sources.jar'
+				exclude '**/*-javadoc.jar'
+			}.files.sort()
+			if (jarFiles.isEmpty()) {
+				throw new GradleException("No primary intrinsic-*.jar files found in downloaded artifacts under ${tmpDir}")
+			}
+
+			jarFiles.each { File jarFile ->
+				def zip = new java.util.zip.ZipFile(jarFile)
+				try {
+					zip.entries().each { entry ->
+						def name = entry.name
+						if (entry.isDirectory()) return
+						if (!name.startsWith('META-INF/native/')) return
+						def rel = name.substring('META-INF/native/'.length())
+						// extract only platform binaries (META-INF/native/<os>-<arch>/*), not intrinsic_bootstrap.c
+						if (!rel.contains('/')) return
+						def target = new File(prebuiltDir, name)
+						target.parentFile.mkdirs()
+						zip.getInputStream(entry).withCloseable { input ->
+							target.withOutputStream { out -> out << input }
+						}
+						logger.lifecycle("syncPrebuiltNative: extracted ${name} from ${jarFile.name}")
+					}
+				} finally {
+					zip.close()
+				}
+			}
+		} finally {
+			tmpDir.deleteDir()
+		}
 	}
 }
 

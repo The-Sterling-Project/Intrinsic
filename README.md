@@ -14,7 +14,7 @@ repositories {
 }
 
 dependencies {
-    implementation("io.github.the-sterling-project:intrinsic:0.4.0")
+    implementation("io.github.the-sterling-project:intrinsic:0.4.1")
 }
 ```
 
@@ -33,7 +33,7 @@ Fabric (`fabric.mod.json`):
 
 On Fabric, Intrinsic starts itself automatically. On NeoForge or standalone Java, call `Intrinsic.initialize()` before using `Unsafe`, `IntrinsicFloat8`, or `Stable*` directly.
 
-## Highlights (`0.4.0`, JDK 25 AVX2+FMA)
+## Highlights (`0.4.1`, JDK 25 AVX2+FMA)
 
 * `IntrinsicFloat8.fmaLoop`: **124.16 GB/s** (`2.35×` vs scalar off-heap)
 * `IntrinsicFloat8.dotF32`: **118.74 GB/s** / **29.69 GFLOP/s** (`6.78×`)
