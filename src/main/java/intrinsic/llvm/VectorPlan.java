@@ -51,14 +51,14 @@ public record VectorPlan(
     public static long arrayBaseOffsetBytes(String arrayDescriptor) {
         if (arrayDescriptor == null) return 0L;
         return switch (arrayDescriptor) {
-            case "[Z" -> (long) jdk.internal.misc.Unsafe.ARRAY_BOOLEAN_BASE_OFFSET;
-            case "[B" -> (long) jdk.internal.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
-            case "[S" -> (long) jdk.internal.misc.Unsafe.ARRAY_SHORT_BASE_OFFSET;
-            case "[C" -> (long) jdk.internal.misc.Unsafe.ARRAY_CHAR_BASE_OFFSET;
-            case "[I" -> (long) jdk.internal.misc.Unsafe.ARRAY_INT_BASE_OFFSET;
-            case "[J" -> (long) jdk.internal.misc.Unsafe.ARRAY_LONG_BASE_OFFSET;
-            case "[F" -> (long) jdk.internal.misc.Unsafe.ARRAY_FLOAT_BASE_OFFSET;
-            case "[D" -> (long) jdk.internal.misc.Unsafe.ARRAY_DOUBLE_BASE_OFFSET;
+            case "[Z" -> (long) intrinsic.internal.misc.Unsafe.ARRAY_BOOLEAN_BASE_OFFSET;
+            case "[B" -> (long) intrinsic.internal.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
+            case "[S" -> (long) intrinsic.internal.misc.Unsafe.ARRAY_SHORT_BASE_OFFSET;
+            case "[C" -> (long) intrinsic.internal.misc.Unsafe.ARRAY_CHAR_BASE_OFFSET;
+            case "[I" -> (long) intrinsic.internal.misc.Unsafe.ARRAY_INT_BASE_OFFSET;
+            case "[J" -> (long) intrinsic.internal.misc.Unsafe.ARRAY_LONG_BASE_OFFSET;
+            case "[F" -> (long) intrinsic.internal.misc.Unsafe.ARRAY_FLOAT_BASE_OFFSET;
+            case "[D" -> (long) intrinsic.internal.misc.Unsafe.ARRAY_DOUBLE_BASE_OFFSET;
             default -> 0L;
         };
     }

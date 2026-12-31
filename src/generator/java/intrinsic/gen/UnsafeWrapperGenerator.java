@@ -47,23 +47,78 @@ public final class UnsafeWrapperGenerator {
         constants.sort(Comparator.comparing(Field::getName));
 
         StringBuilder out = new StringBuilder();
+        out.append("/*\n");
+        out.append(" * Copyright (C) 2026 ExodusCoder9\n");
+        out.append(" * SPDX-License-Identifier: LGPL-3.0-only\n");
+        out.append(" *\n");
+        out.append(" * MACHINE GENERATED FILE, DO NOT EDIT\n");
+        out.append(" */\n\n");
         out.append("package intrinsic.internal.misc;\n\n");
+        out.append("import java.lang.invoke.MethodHandle;\n");
+        out.append("import java.lang.invoke.MethodHandles;\n");
+        out.append("import java.lang.invoke.MethodType;\n");
         out.append("import java.lang.reflect.Field;\n");
         out.append("import jdk.internal.vm.annotation.ForceInline;\n\n");
         out.append("/**\n");
         out.append(" * Exposes static ForceInline wrappers around {@code jdk.internal.misc.Unsafe}.\n");
         out.append(" */\n");
         out.append("public final class Unsafe {\n");
-        out.append("    private static final jdk.internal.misc.Unsafe U = jdk.internal.misc.Unsafe.getUnsafe();\n\n");
+        out.append("    private static final jdk.internal.misc.Unsafe U;\n\n");
         for (Field constant : constants) {
             out.append("    public static final ");
             out.append(typeName(constant.getType()));
             out.append(' ');
             out.append(constant.getName());
-            out.append(" = ").append(UNSAFE_CLASS).append('.').append(constant.getName()).append(";\n");
+            out.append(";\n");
         }
-        out.append("    public static final int PAGE_SIZE = U.pageSize();\n");
+        out.append("    public static final int PAGE_SIZE;\n");
         out.append('\n');
+        out.append("    static {\n");
+        // Export before any bytecode resolves jdk.internal.misc.Unsafe so this wrapper works
+        // from any custom ClassLoader unnamed module regardless of initialization order
+        out.append("        exportJdkInternalMisc();\n");
+        out.append("        try {\n");
+        out.append("            Class<?> jdkUnsafe = Class.forName(\"jdk.internal.misc.Unsafe\", false, null);\n");
+        out.append("            MethodHandles.Lookup lookup = implLookup();\n");
+        out.append("            if (lookup == null) throw new IllegalStateException(\"IMPL_LOOKUP unavailable\");\n");
+        out.append("            U = (jdk.internal.misc.Unsafe) lookup.findStatic(jdkUnsafe, \"getUnsafe\",\n");
+        out.append("                    MethodType.methodType(jdkUnsafe)).invokeWithArguments();\n");
+        for (Field constant : constants) {
+            out.append("            ").append(constant.getName()).append(" = (")
+                    .append(typeName(constant.getType())).append(") lookup.findStaticGetter(jdkUnsafe, \"")
+                    .append(constant.getName()).append("\", ").append(constant.getType().getName())
+                    .append(".class).invokeWithArguments();\n");
+        }
+        out.append("            PAGE_SIZE = U.pageSize();\n");
+        out.append("        } catch (Throwable t) {\n");
+        out.append("            throw new ExceptionInInitializerError(t);\n");
+        out.append("        }\n");
+        out.append("    }\n\n");
+        out.append("    private static void exportJdkInternalMisc() {\n");
+        out.append("        MethodHandles.Lookup lookup = implLookup();\n");
+        out.append("        if (lookup == null) return;\n");
+        out.append("        try {\n");
+        out.append("            MethodHandle addExports = lookup.findVirtual(Module.class, \"implAddExports\",\n");
+        out.append("                    MethodType.methodType(void.class, String.class, Module.class));\n");
+        out.append("            addExports.invoke(Object.class.getModule(), \"jdk.internal.misc\", Unsafe.class.getModule());\n");
+        out.append("        } catch (Throwable ignored) {\n");
+        out.append("        }\n");
+        out.append("    }\n\n");
+        out.append("    private static MethodHandles.Lookup implLookup() {\n");
+        out.append("        try {\n");
+        out.append("            Class<?> sunUnsafeClass = Class.forName(\"sun.misc.Unsafe\");\n");
+        out.append("            Field theUnsafe = sunUnsafeClass.getDeclaredField(\"theUnsafe\");\n");
+        out.append("            theUnsafe.setAccessible(true);\n");
+        out.append("            Object sunUnsafe = theUnsafe.get(null);\n");
+        out.append("            Field implField = MethodHandles.Lookup.class.getDeclaredField(\"IMPL_LOOKUP\");\n");
+        out.append("            Object base = sunUnsafeClass.getMethod(\"staticFieldBase\", Field.class).invoke(sunUnsafe, implField);\n");
+        out.append("            long offset = (long) sunUnsafeClass.getMethod(\"staticFieldOffset\", Field.class).invoke(sunUnsafe, implField);\n");
+        out.append("            return (MethodHandles.Lookup) sunUnsafeClass.getMethod(\"getObject\", Object.class, long.class)\n");
+        out.append("                    .invoke(sunUnsafe, base, offset);\n");
+        out.append("        } catch (Throwable ignored) {\n");
+        out.append("            return null;\n");
+        out.append("        }\n");
+        out.append("    }\n\n");
         out.append("    private Unsafe() {\n");
         out.append("    }\n");
         for (Method method : methods) {

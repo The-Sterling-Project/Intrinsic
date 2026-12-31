@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import intrinsic.Intrinsic;
 import intrinsic.eval.ProfitabilityModel.VectorProfitEstimate;
@@ -38,7 +39,11 @@ import java.lang.foreign.MemorySegment;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -429,6 +434,198 @@ final class AuditFixes15RegressionTest {
         if (supported) {
             assertTrue(HotSpotMetaspace.isContendedUnlocked(),
                     "Expected HotSpotMetaspace.isContendedUnlocked() to be true on " + os);
+        }
+    }
+
+    @Test
+    void customClassLoaderInitializesWithoutIllegalAccessError() throws Exception {
+        runIntrinsicFirstCustomClassLoaderCheck();
+        verifyCustomClassLoaderWithoutCommandLineExports();
+    }
+
+    @Test
+    void customClassLoaderHardeningFixes() throws Exception {
+        runLlvmToBytecodeCompilerCallerModuleCheck();
+        runRepeatInitializeUnlocksNewCallerCheck();
+    }
+
+    // Invoked by a fresh JVM without --add-exports to prove dynamic module unlocking works
+    // for KnotClassLoader-like isolated class loaders in either initialization order
+    public static void main(String[] args) throws Exception {
+        if (args.length > 0 && "hardening".equals(args[0])) {
+            runLlvmToBytecodeCompilerCallerModuleCheck();
+            runRepeatInitializeUnlocksNewCallerCheck();
+        } else if (args.length > 0 && "unsafe-first".equals(args[0])) {
+            runUnsafeFirstCustomClassLoaderCheck();
+        } else {
+            runIntrinsicFirstCustomClassLoaderCheck();
+        }
+        System.out.println("CUSTOM_LOADER_OK");
+    }
+
+    private static void runIntrinsicFirstCustomClassLoaderCheck() throws Exception {
+        try (URLClassLoader child = newCustomClassLoader()) {
+            Module appModule = AuditFixes15RegressionTest.class.getModule();
+            Module childModule = child.getUnnamedModule();
+            assertFalse(appModule.isNamed());
+            assertFalse(childModule.isNamed());
+            assertNotSame(appModule, childModule);
+            Thread current = Thread.currentThread();
+            ClassLoader previous = current.getContextClassLoader();
+            current.setContextClassLoader(child);
+            try {
+                Class<?> intrinsic = Class.forName("intrinsic.Intrinsic", true, child);
+                assertSame(childModule, intrinsic.getModule());
+                try {
+                    intrinsic.getMethod("initialize").invoke(null);
+                    assertTrue(Object.class.getModule().isExported("jdk.internal.misc", childModule),
+                            "java.base/jdk.internal.misc must be exported to the custom ClassLoader unnamed module");
+                    Class<?> unsafe = Class.forName("intrinsic.internal.misc.Unsafe", true, child);
+                    assertTrue(unsafe.getClassLoader() == null || unsafe.getClassLoader() == child);
+                    assertTrue(Object.class.getModule().isExported("jdk.internal.misc", unsafe.getModule()));
+                    assertEquals(8, unsafe.getField("ADDRESS_SIZE").get(null));
+                    assertEquals(8, unsafe.getMethod("addressSize").invoke(null));
+                    Class<?> metaspace = Class.forName("intrinsic.vm.HotSpotMetaspace", true, child);
+                    assertTrue((boolean) metaspace.getMethod("isContendedUnlocked").invoke(null));
+                } catch (Throwable t) {
+                    assertNoLinkageFailure(t);
+                    throw t;
+                }
+            } finally {
+                current.setContextClassLoader(previous);
+            }
+        }
+    }
+
+    private static void runUnsafeFirstCustomClassLoaderCheck() throws Exception {
+        try (URLClassLoader child = newCustomClassLoader()) {
+            Module childModule = child.getUnnamedModule();
+            Thread current = Thread.currentThread();
+            ClassLoader previous = current.getContextClassLoader();
+            current.setContextClassLoader(child);
+            try {
+                Class<?> unsafe = Class.forName("intrinsic.internal.misc.Unsafe", true, child);
+                assertTrue(unsafe.getClassLoader() == null || unsafe.getClassLoader() == child);
+                assertTrue(Object.class.getModule().isExported("jdk.internal.misc", unsafe.getModule()));
+                assertEquals(8, unsafe.getMethod("addressSize").invoke(null));
+                Class<?> intrinsic = Class.forName("intrinsic.Intrinsic", true, child);
+                intrinsic.getMethod("initialize").invoke(null);
+                assertTrue(Object.class.getModule().isExported("jdk.internal.misc", childModule));
+                Class<?> metaspace = Class.forName("intrinsic.vm.HotSpotMetaspace", true, child);
+                assertTrue((boolean) metaspace.getMethod("isContendedUnlocked").invoke(null));
+            } catch (Throwable t) {
+                assertNoLinkageFailure(t);
+                throw t;
+            } finally {
+                current.setContextClassLoader(previous);
+            }
+        }
+    }
+
+    private static void runLlvmToBytecodeCompilerCallerModuleCheck() throws Exception {
+        try (URLClassLoader child = newCustomClassLoader()) {
+            Module childModule = child.getUnnamedModule();
+            Thread current = Thread.currentThread();
+            ClassLoader previous = current.getContextClassLoader();
+            // An unrelated TCCL forces unlocking to come from the StackWalker caller frame
+            current.setContextClassLoader(ClassLoader.getPlatformClassLoader());
+            try {
+                Class<?> compiler = Class.forName("intrinsic.llvm.LlvmToBytecodeCompiler", true, child);
+                assertSame(childModule, compiler.getModule());
+                assertTrue(Object.class.getModule().isExported("jdk.internal.misc", childModule),
+                        "java.base/jdk.internal.misc must be exported to the compiler caller module");
+                Class<?> jdkUnsafe = Class.forName("jdk.internal.misc.Unsafe", false, null);
+                boolean expected = jdkUnsafe.getMethod("arrayBaseOffset", Class.class).getReturnType() == int.class;
+                Field probe = compiler.getDeclaredField("UNSAFE_ARRAY_BASE_OFFSET_RETURNS_INT");
+                probe.setAccessible(true);
+                assertEquals(expected, probe.get(null),
+                        "LlvmToBytecodeCompiler static unsafe probe must match the live JDK signature");
+                Class<?> plan = Class.forName("intrinsic.llvm.VectorPlan", true, child);
+                assertTrue(((Number) plan.getMethod("arrayBaseOffsetBytes", String.class).invoke(null, "[I")).longValue() > 0L,
+                        "VectorPlan must resolve array base offsets through the bootstrap Unsafe wrapper");
+            } catch (Throwable t) {
+                assertNoLinkageFailure(t);
+                throw t;
+            } finally {
+                current.setContextClassLoader(previous);
+            }
+        }
+    }
+
+    private static void runRepeatInitializeUnlocksNewCallerCheck() throws Exception {
+        try (URLClassLoader first = newCustomClassLoader(); URLClassLoader second = newCustomClassLoader()) {
+            Module firstModule = first.getUnnamedModule();
+            Module secondModule = second.getUnnamedModule();
+            assertNotSame(firstModule, secondModule);
+            Thread current = Thread.currentThread();
+            ClassLoader previous = current.getContextClassLoader();
+            current.setContextClassLoader(first);
+            try {
+                Class<?> firstIntrinsic = Class.forName("intrinsic.Intrinsic", true, first);
+                assertSame(firstModule, firstIntrinsic.getModule());
+                firstIntrinsic.getMethod("initialize").invoke(null);
+                Field initialized = firstIntrinsic.getDeclaredField("initialized");
+                initialized.setAccessible(true);
+                assertTrue((boolean) initialized.get(null));
+                assertTrue(Object.class.getModule().isExported("jdk.internal.misc", firstModule));
+                // Repeat call on the already-initialized Intrinsic with a newly seen caller/TCCL unnamed module
+                current.setContextClassLoader(second);
+                firstIntrinsic.getMethod("initialize").invoke(null);
+                assertTrue(Object.class.getModule().isExported("jdk.internal.misc", secondModule),
+                        "Repeat initialize must unlock a newly seen context ClassLoader unnamed module");
+                // A second distinct custom loader caller invoking its own Intrinsic.initialize() also succeeds
+                current.setContextClassLoader(ClassLoader.getPlatformClassLoader());
+                Class<?> secondIntrinsic = Class.forName("intrinsic.Intrinsic", true, second);
+                assertSame(secondModule, secondIntrinsic.getModule());
+                secondIntrinsic.getMethod("initialize").invoke(null);
+                assertTrue(Object.class.getModule().isExported("jdk.internal.misc", secondModule));
+                Class<?> secondCompiler = Class.forName("intrinsic.llvm.LlvmToBytecodeCompiler", true, second);
+                assertSame(secondModule, secondCompiler.getModule());
+            } catch (Throwable t) {
+                assertNoLinkageFailure(t);
+                throw t;
+            } finally {
+                current.setContextClassLoader(previous);
+            }
+        }
+    }
+
+    private static void assertNoLinkageFailure(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause() == c ? null : c.getCause()) {
+            if (c instanceof IllegalAccessError || c instanceof ExceptionInInitializerError) {
+                fail("Custom ClassLoader must not fail with IllegalAccessError or ExceptionInInitializerError", c);
+            }
+        }
+    }
+
+    private static URLClassLoader newCustomClassLoader() throws Exception {
+        Path classesDir = Path.of("build/classes/java/main").toAbsolutePath();
+        Path resourcesDir = Path.of("build/resources/main").toAbsolutePath();
+        assertTrue(Files.isDirectory(classesDir), "Missing compiled main classes at " + classesDir);
+        assertTrue(Files.isDirectory(resourcesDir), "Missing main resources at " + resourcesDir);
+        URL[] urls = { classesDir.toUri().toURL(), resourcesDir.toUri().toURL() };
+        return new URLClassLoader(urls, ClassLoader.getPlatformClassLoader());
+    }
+
+    private static void verifyCustomClassLoaderWithoutCommandLineExports() throws Exception {
+        for (String mode : List.of("intrinsic-first", "unsafe-first", "hardening")) {
+            List<String> command = new ArrayList<>();
+            command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+            command.add("--add-modules=jdk.incubator.vector");
+            if (ModuleLayer.boot().findModule("jdk.internal.vm.ci").isPresent()) {
+                command.add("--add-modules=jdk.internal.vm.ci");
+            }
+            command.add("--enable-native-access=ALL-UNNAMED");
+            command.add("-XX:+UseSerialGC");
+            command.add("-cp");
+            command.add(System.getProperty("java.class.path"));
+            command.add(AuditFixes15RegressionTest.class.getName());
+            command.add(mode);
+            Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            int exit = process.waitFor();
+            assertEquals(0, exit, "Isolated JVM (" + mode + ") without --add-exports flags failed\n" + output);
+            assertTrue(output.contains("CUSTOM_LOADER_OK"), "Missing custom loader success marker for " + mode + "\n" + output);
         }
     }
 

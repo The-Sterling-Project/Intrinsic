@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import jdk.internal.classfile.components.ClassRemapper;
 import intrinsic.annotation.IntrinsicOptimize;
@@ -37,11 +38,19 @@ import intrinsic.llvm.LlvmToBytecodeCompiler;
  */
 public final class Intrinsic {
     private static final String MODULE_VECTOR = "jdk.incubator.vector";
+    private static final String MODULE_JVMCI = "jdk.internal.vm.ci";
     private static final String PACKAGE_UNSAFE = "jdk.internal.misc";
     private static final String PACKAGE_VM_ANNOTATION = "jdk.internal.vm.annotation";
     private static final String PACKAGE_VM_VECTOR = "jdk.internal.vm.vector";
     private static final String PACKAGE_CLASSFILE_COMPONENTS = "jdk.internal.classfile.components";
     private static final String PACKAGE_VECTOR = "jdk.incubator.vector";
+    private static final String[] BASE_UNLOCKED_PACKAGES = {
+            PACKAGE_UNSAFE, PACKAGE_VM_ANNOTATION, PACKAGE_VM_VECTOR, PACKAGE_CLASSFILE_COMPONENTS
+    };
+    private static final String[] JVMCI_UNLOCKED_PACKAGES = {
+            "jdk.vm.ci.runtime", "jdk.vm.ci.code", "jdk.vm.ci.code.site", "jdk.vm.ci.hotspot",
+            "jdk.vm.ci.meta", "jdk.vm.ci.common", "jdk.vm.ci.amd64", "jdk.vm.ci.aarch64", "jdk.vm.ci.services"
+    };
     private static final String CLASS_UNSAFE_RESOURCE = "/intrinsic/internal/misc/Unsafe.class";
     private static final String CLASS_UNSAFE_NAME = "intrinsic.internal.misc.Unsafe";
     private static final String CLASS_FLOAT8_RESOURCE = "/intrinsic/vector/IntrinsicFloat8.class";
@@ -133,6 +142,7 @@ public final class Intrinsic {
     private static final MethodHandle DEFINE_HIDDEN_CLASS_AS_LOOKUP;
     private static final Module VECTOR_MODULE;
     private static final Object INIT_LOCK = new Object();
+    private static final Set<Module> EARLY_UNLOCKED_MODULES = ConcurrentHashMap.newKeySet();
     private static volatile boolean initialized;
     private static volatile boolean initFailed;
     private static volatile Thread initializingThread;
@@ -717,6 +727,9 @@ public final class Intrinsic {
      * Performs one time runtime setup. Safe to call more than once.
      */
     public static void initialize() {
+        // Export before any initialization short-circuit so repeat calls from a new caller or context
+        // ClassLoader unnamed module also unlock their packages in O(1) without redundant work
+        unlockEarlyModules(callerModule());
         Thread current = Thread.currentThread();
         if (initialized || initFailed || initializingThread == current) {
             return;
@@ -732,6 +745,9 @@ public final class Intrinsic {
             initializingThread = current;
             initError = null;
             try {
+                // Export before bootstrapUnsafe or any HotSpotVmStructs/HotSpotMetaspace reference so custom
+                // ClassLoader unnamed modules (KnotClassLoader, TransformingClassLoader, URLClassLoader) can
+                // resolve jdk.internal.misc.Unsafe regardless of initialization order
                 bootstrapUnsafe();
                 intrinsic.vm.HotSpotMetaspace.unlockContended();
                 ClassLoader selfLoader = Intrinsic.class.getClassLoader();
@@ -1097,21 +1113,76 @@ public final class Intrinsic {
     }
 
 
+    private static Module callerModule() {
+        try {
+            return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+                    .walk(frames -> frames
+                            .map(StackWalker.StackFrame::getDeclaringClass)
+                            .filter(clazz -> clazz != Intrinsic.class)
+                            .map(Class::getModule)
+                            .findFirst()
+                            .orElse(null));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void unlockEarlyModules(Module callerModule) {
+        unlockEarlyModule(Intrinsic.class.getModule());
+        ClassLoader selfLoader = Intrinsic.class.getClassLoader();
+        Module unsafeModule = bootstrapUnsafeModule;
+        if (unsafeModule == null && isLoaded(selfLoader, CLASS_UNSAFE_NAME)) {
+            try {
+                unsafeModule = Class.forName(CLASS_UNSAFE_NAME, false, selfLoader).getModule();
+            } catch (Throwable ignored) {
+            }
+        }
+        unlockEarlyModule(unsafeModule);
+        unlockEarlyModule(callerModule);
+        ClassLoader contextLoader = Thread.currentThread().getContextClassLoader();
+        if (contextLoader != null) {
+            unlockEarlyModule(contextLoader.getUnnamedModule());
+        }
+    }
+
+    private static void unlockEarlyModule(Module target) {
+        if (target != null && EARLY_UNLOCKED_MODULES.add(target)) {
+            exportUnlockedPackages(target);
+        }
+    }
+
+    private static void exportUnlockedPackages(Module target) {
+        if (target == null) {
+            return;
+        }
+        Module base = Object.class.getModule();
+        for (String pkg : BASE_UNLOCKED_PACKAGES) {
+            invoke(ADD_EXPORTS, base, pkg, target);
+            invoke(ADD_OPENS, base, pkg, target);
+        }
+        Optional<Module> jvmci = ModuleLayer.boot().findModule(MODULE_JVMCI);
+        if (jvmci.isPresent()) {
+            Module jvmciModule = jvmci.get();
+            for (String pkg : JVMCI_UNLOCKED_PACKAGES) {
+                if (jvmciModule.getPackages().contains(pkg)) {
+                    invoke(ADD_EXPORTS, jvmciModule, pkg, target);
+                    invoke(ADD_OPENS, jvmciModule, pkg, target);
+                }
+            }
+            if (target.isNamed()) {
+                invoke(ADD_READS, target, jvmciModule);
+            }
+        }
+    }
+
     /**
-     * Exports and opens required {@code java.base} and {@code jdk.incubator.vector} packages to {@code target}, adds read edges, and enables native access.
+     * Exports and opens required {@code java.base}, {@code jdk.internal.vm.ci} and {@code jdk.incubator.vector} packages to {@code target}, adds read edges, and enables native access.
      */
     public static void unlockModule(Module target) {
         if (target == null) {
             return;
         }
-        Module base = Object.class.getModule();
-        invoke(ADD_EXPORTS, base, PACKAGE_UNSAFE, target);
-        invoke(ADD_OPENS, base, PACKAGE_UNSAFE, target);
-        invoke(ADD_EXPORTS, base, PACKAGE_VM_ANNOTATION, target);
-        invoke(ADD_OPENS, base, PACKAGE_VM_ANNOTATION, target);
-        invoke(ADD_EXPORTS, base, PACKAGE_VM_VECTOR, target);
-        invoke(ADD_OPENS, base, PACKAGE_VM_VECTOR, target);
-        invoke(ADD_EXPORTS, base, PACKAGE_CLASSFILE_COMPONENTS, target);
+        exportUnlockedPackages(target);
         Module vector = VECTOR_MODULE;
         if (vector != null) {
             invoke(ADD_EXPORTS, vector, PACKAGE_VECTOR, target);
