@@ -82,8 +82,9 @@ public final class LlvmToBytecodeCompiler {
 
     private static boolean unsafeArrayBaseOffsetReturnsInt() {
         try {
+            intrinsic.Intrinsic.initialize();
             return jdk.internal.misc.Unsafe.class.getMethod("arrayBaseOffset", Class.class).getReturnType() == int.class;
-        } catch (ReflectiveOperationException e) {
+        } catch (Throwable ignored) {
             return false;
         }
     }

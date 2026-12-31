@@ -7,6 +7,9 @@
 
 package intrinsic.internal.misc;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import jdk.internal.vm.annotation.ForceInline;
 
@@ -14,28 +17,90 @@ import jdk.internal.vm.annotation.ForceInline;
  * Exposes static ForceInline wrappers around {@code jdk.internal.misc.Unsafe}.
  */
 public final class Unsafe {
-    private static final jdk.internal.misc.Unsafe U = jdk.internal.misc.Unsafe.getUnsafe();
-    public static final int ADDRESS_SIZE = jdk.internal.misc.Unsafe.ADDRESS_SIZE;
-    public static final long ARRAY_BOOLEAN_BASE_OFFSET = jdk.internal.misc.Unsafe.ARRAY_BOOLEAN_BASE_OFFSET;
-    public static final int ARRAY_BOOLEAN_INDEX_SCALE = jdk.internal.misc.Unsafe.ARRAY_BOOLEAN_INDEX_SCALE;
-    public static final long ARRAY_BYTE_BASE_OFFSET = jdk.internal.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
-    public static final int ARRAY_BYTE_INDEX_SCALE = jdk.internal.misc.Unsafe.ARRAY_BYTE_INDEX_SCALE;
-    public static final long ARRAY_CHAR_BASE_OFFSET = jdk.internal.misc.Unsafe.ARRAY_CHAR_BASE_OFFSET;
-    public static final int ARRAY_CHAR_INDEX_SCALE = jdk.internal.misc.Unsafe.ARRAY_CHAR_INDEX_SCALE;
-    public static final long ARRAY_DOUBLE_BASE_OFFSET = jdk.internal.misc.Unsafe.ARRAY_DOUBLE_BASE_OFFSET;
-    public static final int ARRAY_DOUBLE_INDEX_SCALE = jdk.internal.misc.Unsafe.ARRAY_DOUBLE_INDEX_SCALE;
-    public static final long ARRAY_FLOAT_BASE_OFFSET = jdk.internal.misc.Unsafe.ARRAY_FLOAT_BASE_OFFSET;
-    public static final int ARRAY_FLOAT_INDEX_SCALE = jdk.internal.misc.Unsafe.ARRAY_FLOAT_INDEX_SCALE;
-    public static final long ARRAY_INT_BASE_OFFSET = jdk.internal.misc.Unsafe.ARRAY_INT_BASE_OFFSET;
-    public static final int ARRAY_INT_INDEX_SCALE = jdk.internal.misc.Unsafe.ARRAY_INT_INDEX_SCALE;
-    public static final long ARRAY_LONG_BASE_OFFSET = jdk.internal.misc.Unsafe.ARRAY_LONG_BASE_OFFSET;
-    public static final int ARRAY_LONG_INDEX_SCALE = jdk.internal.misc.Unsafe.ARRAY_LONG_INDEX_SCALE;
-    public static final long ARRAY_OBJECT_BASE_OFFSET = jdk.internal.misc.Unsafe.ARRAY_OBJECT_BASE_OFFSET;
-    public static final int ARRAY_OBJECT_INDEX_SCALE = jdk.internal.misc.Unsafe.ARRAY_OBJECT_INDEX_SCALE;
-    public static final long ARRAY_SHORT_BASE_OFFSET = jdk.internal.misc.Unsafe.ARRAY_SHORT_BASE_OFFSET;
-    public static final int ARRAY_SHORT_INDEX_SCALE = jdk.internal.misc.Unsafe.ARRAY_SHORT_INDEX_SCALE;
-    public static final long INVALID_FIELD_OFFSET = jdk.internal.misc.Unsafe.INVALID_FIELD_OFFSET;
-    public static final int PAGE_SIZE = U.pageSize();
+    private static final jdk.internal.misc.Unsafe U;
+
+    public static final int ADDRESS_SIZE;
+    public static final long ARRAY_BOOLEAN_BASE_OFFSET;
+    public static final int ARRAY_BOOLEAN_INDEX_SCALE;
+    public static final long ARRAY_BYTE_BASE_OFFSET;
+    public static final int ARRAY_BYTE_INDEX_SCALE;
+    public static final long ARRAY_CHAR_BASE_OFFSET;
+    public static final int ARRAY_CHAR_INDEX_SCALE;
+    public static final long ARRAY_DOUBLE_BASE_OFFSET;
+    public static final int ARRAY_DOUBLE_INDEX_SCALE;
+    public static final long ARRAY_FLOAT_BASE_OFFSET;
+    public static final int ARRAY_FLOAT_INDEX_SCALE;
+    public static final long ARRAY_INT_BASE_OFFSET;
+    public static final int ARRAY_INT_INDEX_SCALE;
+    public static final long ARRAY_LONG_BASE_OFFSET;
+    public static final int ARRAY_LONG_INDEX_SCALE;
+    public static final long ARRAY_OBJECT_BASE_OFFSET;
+    public static final int ARRAY_OBJECT_INDEX_SCALE;
+    public static final long ARRAY_SHORT_BASE_OFFSET;
+    public static final int ARRAY_SHORT_INDEX_SCALE;
+    public static final long INVALID_FIELD_OFFSET;
+    public static final int PAGE_SIZE;
+
+    static {
+        exportJdkInternalMisc();
+        try {
+            Class<?> jdkUnsafe = Class.forName("jdk.internal.misc.Unsafe", false, null);
+            MethodHandles.Lookup lookup = implLookup();
+            if (lookup == null) throw new IllegalStateException("IMPL_LOOKUP unavailable");
+            U = (jdk.internal.misc.Unsafe) lookup.findStatic(jdkUnsafe, "getUnsafe",
+                    MethodType.methodType(jdkUnsafe)).invokeWithArguments();
+            ADDRESS_SIZE = (int) lookup.findStaticGetter(jdkUnsafe, "ADDRESS_SIZE", int.class).invokeWithArguments();
+            ARRAY_BOOLEAN_BASE_OFFSET = (long) lookup.findStaticGetter(jdkUnsafe, "ARRAY_BOOLEAN_BASE_OFFSET", long.class).invokeWithArguments();
+            ARRAY_BOOLEAN_INDEX_SCALE = (int) lookup.findStaticGetter(jdkUnsafe, "ARRAY_BOOLEAN_INDEX_SCALE", int.class).invokeWithArguments();
+            ARRAY_BYTE_BASE_OFFSET = (long) lookup.findStaticGetter(jdkUnsafe, "ARRAY_BYTE_BASE_OFFSET", long.class).invokeWithArguments();
+            ARRAY_BYTE_INDEX_SCALE = (int) lookup.findStaticGetter(jdkUnsafe, "ARRAY_BYTE_INDEX_SCALE", int.class).invokeWithArguments();
+            ARRAY_CHAR_BASE_OFFSET = (long) lookup.findStaticGetter(jdkUnsafe, "ARRAY_CHAR_BASE_OFFSET", long.class).invokeWithArguments();
+            ARRAY_CHAR_INDEX_SCALE = (int) lookup.findStaticGetter(jdkUnsafe, "ARRAY_CHAR_INDEX_SCALE", int.class).invokeWithArguments();
+            ARRAY_DOUBLE_BASE_OFFSET = (long) lookup.findStaticGetter(jdkUnsafe, "ARRAY_DOUBLE_BASE_OFFSET", long.class).invokeWithArguments();
+            ARRAY_DOUBLE_INDEX_SCALE = (int) lookup.findStaticGetter(jdkUnsafe, "ARRAY_DOUBLE_INDEX_SCALE", int.class).invokeWithArguments();
+            ARRAY_FLOAT_BASE_OFFSET = (long) lookup.findStaticGetter(jdkUnsafe, "ARRAY_FLOAT_BASE_OFFSET", long.class).invokeWithArguments();
+            ARRAY_FLOAT_INDEX_SCALE = (int) lookup.findStaticGetter(jdkUnsafe, "ARRAY_FLOAT_INDEX_SCALE", int.class).invokeWithArguments();
+            ARRAY_INT_BASE_OFFSET = (long) lookup.findStaticGetter(jdkUnsafe, "ARRAY_INT_BASE_OFFSET", long.class).invokeWithArguments();
+            ARRAY_INT_INDEX_SCALE = (int) lookup.findStaticGetter(jdkUnsafe, "ARRAY_INT_INDEX_SCALE", int.class).invokeWithArguments();
+            ARRAY_LONG_BASE_OFFSET = (long) lookup.findStaticGetter(jdkUnsafe, "ARRAY_LONG_BASE_OFFSET", long.class).invokeWithArguments();
+            ARRAY_LONG_INDEX_SCALE = (int) lookup.findStaticGetter(jdkUnsafe, "ARRAY_LONG_INDEX_SCALE", int.class).invokeWithArguments();
+            ARRAY_OBJECT_BASE_OFFSET = (long) lookup.findStaticGetter(jdkUnsafe, "ARRAY_OBJECT_BASE_OFFSET", long.class).invokeWithArguments();
+            ARRAY_OBJECT_INDEX_SCALE = (int) lookup.findStaticGetter(jdkUnsafe, "ARRAY_OBJECT_INDEX_SCALE", int.class).invokeWithArguments();
+            ARRAY_SHORT_BASE_OFFSET = (long) lookup.findStaticGetter(jdkUnsafe, "ARRAY_SHORT_BASE_OFFSET", long.class).invokeWithArguments();
+            ARRAY_SHORT_INDEX_SCALE = (int) lookup.findStaticGetter(jdkUnsafe, "ARRAY_SHORT_INDEX_SCALE", int.class).invokeWithArguments();
+            INVALID_FIELD_OFFSET = (long) lookup.findStaticGetter(jdkUnsafe, "INVALID_FIELD_OFFSET", long.class).invokeWithArguments();
+            PAGE_SIZE = U.pageSize();
+        } catch (Throwable t) {
+            throw new ExceptionInInitializerError(t);
+        }
+    }
+
+    private static void exportJdkInternalMisc() {
+        MethodHandles.Lookup lookup = implLookup();
+        if (lookup == null) return;
+        try {
+            MethodHandle addExports = lookup.findVirtual(Module.class, "implAddExports",
+                    MethodType.methodType(void.class, String.class, Module.class));
+            addExports.invoke(Object.class.getModule(), "jdk.internal.misc", Unsafe.class.getModule());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static MethodHandles.Lookup implLookup() {
+        try {
+            Class<?> sunUnsafeClass = Class.forName("sun.misc.Unsafe");
+            Field theUnsafe = sunUnsafeClass.getDeclaredField("theUnsafe");
+            theUnsafe.setAccessible(true);
+            Object sunUnsafe = theUnsafe.get(null);
+            Field implField = MethodHandles.Lookup.class.getDeclaredField("IMPL_LOOKUP");
+            Object base = sunUnsafeClass.getMethod("staticFieldBase", Field.class).invoke(sunUnsafe, implField);
+            long offset = (long) sunUnsafeClass.getMethod("staticFieldOffset", Field.class).invoke(sunUnsafe, implField);
+            return (MethodHandles.Lookup) sunUnsafeClass.getMethod("getObject", Object.class, long.class)
+                    .invoke(sunUnsafe, base, offset);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
 
     private Unsafe() {
     }
